@@ -328,15 +328,15 @@ namespace Singularity.Apps {
             sync_timer_actions();
         }
 
-        public string window_kind(Gtk.Window w) {
+        public string window_kind(Sit.Window w) {
             return (w is ClockWindow) ? "clock" : "";
         }
 
-        public Variant save_window(Gtk.Window w) {
+        public Variant save_window(Sit.Window w) {
             return new VariantDict().end();
         }
 
-        public async Gtk.Window? rebuild_window(string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window(string kind, Variant data) throws Error {
             if (kind != "clock") return null;
             if (window != null) window.destroy();
             var w = new ClockWindow(this);
@@ -423,11 +423,11 @@ namespace Singularity.Apps {
         }
 
         private void setup_styles() {
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_string(CLOCK_CSS);
-            Gtk.StyleContext.add_provider_for_display(
+            Sit.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_USER + 2);
+                Sit.STYLE_PROVIDER_PRIORITY_USER + 2);
         }
 
         private const string CLOCK_CSS = """

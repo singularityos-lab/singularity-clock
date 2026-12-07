@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity;
 using Singularity.Apps;
 
@@ -84,7 +84,7 @@ namespace ClockTimerTile {
             context.remove_panel_widget(indicator);
         }
 
-        public Gtk.Widget? get_settings_widget() {
+        public Sit.Widget? get_settings_widget() {
             return null;
         }
 
@@ -233,7 +233,7 @@ namespace ClockTimerTile {
             }
         }
 
-        private Gtk.Widget build_detail() {
+        private Sit.Widget build_detail() {
             var box = new Box(Orientation.VERTICAL, 16);
             box.margin_top = 12;
             box.margin_bottom = 12;

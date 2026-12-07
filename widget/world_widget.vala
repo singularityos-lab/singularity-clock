@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity;
 
 namespace SingularityClockWidget {
@@ -20,7 +20,7 @@ namespace SingularityClockWidget {
         }
         private WidgetSize[] _sizes;
 
-        public Gtk.Widget create_instance(string instance_id, WidgetSize size, Variant? config) {
+        public Sit.Widget create_instance(string instance_id, WidgetSize size, Variant? config) {
             return new WorldInstance(size);
         }
     }

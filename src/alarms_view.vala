@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps {
@@ -43,7 +43,7 @@ namespace Singularity.Apps {
 
         private void open_dialog(Alarm? alarm) {
             var dialog = new AlarmDialog(app, alarm);
-            dialog.transient_for = get_root() as Gtk.Window;
+            dialog.transient_for = get_root() as Sit.Window;
             dialog.open_dialog();
         }
 

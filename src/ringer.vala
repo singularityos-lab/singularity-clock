@@ -8,7 +8,7 @@ namespace Singularity.Apps {
         };
 
         private unowned GLib.Application app;
-        private Gtk.MediaFile? media = null;
+        private Sit.MediaFile? media = null;
         private Subprocess? player = null;
         private uint stop_id = 0;
         private bool active = false;
@@ -71,7 +71,7 @@ namespace Singularity.Apps {
         private void play() {
             string? path = sound_path();
             if (path == null) return;
-            media = Gtk.MediaFile.for_filename(path);
+            media = Sit.MediaFile.for_filename(path);
             media.loop = true;
             media.notify["error"].connect(() => {
                 if (media != null && media.error != null) {
