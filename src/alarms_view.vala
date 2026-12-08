@@ -19,7 +19,7 @@ namespace Singularity.Apps {
             empty.is_section = true;
             empty.app_icon_name = "dev.sinty.clock";
             empty.title = _("No Alarms");
-            empty.subtitle = _("Alarms ring even when Clock is closed");
+            empty.subtitle = _("Alarms ring with Clock closed");
             empty.add_action("dev.sinty.clock", _("New Alarm"), _("Choose a time, the days it repeats and a label"), () => add_alarm());
             content.add_named(empty, "empty");
 

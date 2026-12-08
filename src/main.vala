@@ -241,7 +241,7 @@ namespace Singularity.Apps {
                 return;
             }
             if (kind.is_break()) {
-                ringer.ring("timer", _("Break Is Over"), _("Start the next focus session when you are ready"), false, 1);
+                ringer.ring("timer", _("Break Is Over"), _("Next focus session is ready"), false, 1);
                 return;
             }
             ringer.ring("timer", _("Timer"), _("Time is up"), false, settings.get_int("ring-minutes"));
