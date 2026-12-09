@@ -56,7 +56,7 @@ namespace SingularityClockWidget {
             var cities_click = new GestureClick();
             cities_click.released.connect(() => open_view("world"));
             cities.add_controller(cities_click);
-            cities.cursor = new Gdk.Cursor.from_name("pointer", null);
+            cities.cursor = new Sit.Cursor.from_name("pointer", null);
             inner.append(cities);
 
             if (size.h >= 2) {
@@ -213,7 +213,7 @@ namespace SingularityClockWidget {
             var click = new GestureClick();
             click.released.connect(() => open_view("alarms"));
             texts.add_controller(click);
-            texts.cursor = new Gdk.Cursor.from_name("pointer", null);
+            texts.cursor = new Sit.Cursor.from_name("pointer", null);
             var title = new Label("");
             title.xalign = 0;
             title.add_css_class("heading");
@@ -304,7 +304,7 @@ namespace SingularityClockWidget {
         string locale_dir = "/usr/share/locale";
         try {
             string exe = FileUtils.read_link("/proc/self/exe");
-            locale_dir = Path.build_filename(Path.get_dirname(Path.get_dirname(exe)), "share", "locale");
+            locale_dir = GLib.Path.build_filename(GLib.Path.get_dirname(GLib.Path.get_dirname(exe)), "share", "locale");
         } catch (Error e) {
         }
         Intl.bindtextdomain("singularity-clock", locale_dir);

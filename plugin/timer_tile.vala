@@ -41,7 +41,7 @@ namespace ClockTimerTile {
             string locale_dir = "/usr/share/locale";
             try {
                 string exe = FileUtils.read_link("/proc/self/exe");
-                locale_dir = Path.build_filename(Path.get_dirname(Path.get_dirname(exe)), "share", "locale");
+                locale_dir = GLib.Path.build_filename(GLib.Path.get_dirname(GLib.Path.get_dirname(exe)), "share", "locale");
             } catch (Error e) {
             }
             Intl.bindtextdomain("singularity-clock", locale_dir);
@@ -314,7 +314,7 @@ namespace ClockTimerTile {
 
         private static void ensure_style() {
             if (styled) return;
-            var display = Gdk.Display.get_default();
+            var display = Sit.Display.get_default();
             if (display == null) return;
             styled = true;
             var provider = new CssProvider();

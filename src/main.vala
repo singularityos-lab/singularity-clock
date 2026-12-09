@@ -426,7 +426,7 @@ namespace Singularity.Apps {
             var provider = new Sit.CssProvider();
             provider.load_from_string(CLOCK_CSS);
             Sit.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(), provider,
+                Sit.Display.get_default(), provider,
                 Sit.STYLE_PROVIDER_PRIORITY_USER + 2);
         }
 
