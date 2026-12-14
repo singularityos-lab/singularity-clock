@@ -74,16 +74,6 @@ install_data('widget/dev.sinty.clock.world.widget',
   install_dir: get_option('datadir') / 'singularity' / 'widgets'
 )
 
-shared_module('clock-timer-tile',
-  files('plugin/timer_tile.vala', 'src/timer_text.vala'),
-  dependencies: [gtk_dep, libsingularity_dep, dependency('libpeas-2')],
-  install: true,
-  install_dir: get_option('libdir') / 'singularity' / 'plugins' / 'clock-timer-tile'
-)
-install_data('plugin/clock-timer-tile.plugin',
-  install_dir: get_option('libdir') / 'singularity' / 'plugins' / 'clock-timer-tile'
-)
-
 service_conf = configuration_data()
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
 configure_file(
