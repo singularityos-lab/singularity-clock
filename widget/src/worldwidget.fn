@@ -134,7 +134,8 @@ fn followTime(card worldCard) void {
     ticks.Edit(fn(&all col.Map<cardTick>) void capture(key) { all.Set(key, cardTick { source = 0 }) })
     const passed i64 = (gio.GetRealTime() / 1000) % 60000
     const left i64 = i64.From(60000) - passed
-    const delay = u32.From(if left < 500 { 500 } else { left }) else { 500 }
+    const least i64 = 500
+    const delay = u32.From(if left < least { least } else { left }) else { 500 }
     const started = text.Copy(key)
     const first = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(card, $started) {
         card.refresh()
