@@ -1,9 +1,12 @@
 package main
 
+import clocktimes as times
 import sit.gio as gio
 
+fn expect(held bool, what String) void { if !held { fail(what) } }
+
 fn moment(year i32, month i32, day i32, hour i32, minute i32) gio.DateTime {
-    const made = gio.NewDateTimeLocal(year, month, day, hour, minute, 0.0) else { panic("bad test date") }
+    const made = gio.NewDateTimeLocal(year, month, day, hour, minute, 0.0) else { fail("bad test date") }
     made
 }
 
@@ -15,27 +18,27 @@ fn isMoment(value gio.DateTime, year i32, month i32, day i32, hour i32, minute i
 fn daysOf(days u32) String { alarm { id = "a" hour = 7 minute = 0 days = days label = "" enabled = true }.daysText() }
 
 test "/alarm/once-later-today" {
-    assert(isMoment(nextOccurrence(7, 30, 0, moment(2026, 9, 25, 6, 0)), 2026, 9, 25, 7, 30))
+    expect(isMoment(times.NextOccurrence(7, 30, 0, moment(2026, 9, 25, 6, 0)), 2026, 9, 25, 7, 30), "isMoment(times.NextOccurrence(7, 30, 0, moment(2026, 9, 25, 6, 0)), 2026, 9, 25, 7, 30)")
 }
 
 test "/alarm/once-rolls-to-tomorrow" {
-    assert(isMoment(nextOccurrence(7, 30, 0, moment(2026, 9, 25, 7, 30)), 2026, 9, 26, 7, 30))
+    expect(isMoment(times.NextOccurrence(7, 30, 0, moment(2026, 9, 25, 7, 30)), 2026, 9, 26, 7, 30), "isMoment(times.NextOccurrence(7, 30, 0, moment(2026, 9, 25, 7, 30)), 2026, 9, 26, 7, 30)")
 }
 
 test "/alarm/weekdays-skip-weekend" {
-    assert(isMoment(nextOccurrence(7, 0, weekdays(), moment(2026, 9, 25, 8, 0)), 2026, 9, 28, 7, 0))
+    expect(isMoment(times.NextOccurrence(7, 0, weekdays(), moment(2026, 9, 25, 8, 0)), 2026, 9, 28, 7, 0), "isMoment(times.NextOccurrence(7, 0, weekdays(), moment(2026, 9, 25, 8, 0)), 2026, 9, 28, 7, 0)")
 }
 
 test "/alarm/single-weekday" {
-    assert(isMoment(nextOccurrence(9, 15, monday() << 6, moment(2026, 9, 25, 12, 0)), 2026, 9, 27, 9, 15))
+    expect(isMoment(times.NextOccurrence(9, 15, monday() << 6, moment(2026, 9, 25, 12, 0)), 2026, 9, 27, 9, 15), "isMoment(times.NextOccurrence(9, 15, monday() << 6, moment(2026, 9, 25, 12, 0)), 2026, 9, 27, 9, 15)")
 }
 
 test "/alarm/same-day-next-week" {
-    assert(isMoment(nextOccurrence(6, 0, monday() << 4, moment(2026, 9, 25, 6, 0)), 2026, 10, 2, 6, 0))
+    expect(isMoment(times.NextOccurrence(6, 0, monday() << 4, moment(2026, 9, 25, 6, 0)), 2026, 10, 2, 6, 0), "isMoment(times.NextOccurrence(6, 0, monday() << 4, moment(2026, 9, 25, 6, 0)), 2026, 10, 2, 6, 0)")
 }
 
 test "/alarm/days-text" {
-    assert(daysOf(0) == "Once")
-    assert(daysOf(weekdays()) == "Weekdays")
-    assert(daysOf(monday() | (monday() << 2)) == "Mon, Wed")
+    expect(daysOf(0) == "Once", "daysOf(0) == 'Once'")
+    expect(daysOf(weekdays()) == "Weekdays", "daysOf(weekdays()) == 'Weekdays'")
+    expect(daysOf(monday() | (monday() << 2)) == "Mon, Wed", "daysOf(monday() | (monday() << 2)) == 'Mon, Wed'")
 }

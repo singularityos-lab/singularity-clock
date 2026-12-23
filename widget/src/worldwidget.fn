@@ -1,0 +1,338 @@
+package clockwidget
+
+import clocktimes as times
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-clock", message) }
+
+fn minute() i64 { 60000000 }
+
+/// Creates the provider of the world clocks widget.
+fn NewWorldProvider() sinty.OverviewWidgetProvider {
+    var sizes = col.NewVec<sinty.WidgetSize>()
+    sizes.Push(sinty.NewWidgetSize(2, 1))
+    sizes.Push(sinty.NewWidgetSize(2, 2))
+    sinty.NewOverviewWidgetProvider("clock.world", "dev.sinty.clock", tr("World Clocks"), "preferences-system-time-symbolic", sizes,
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            discard config
+            newWorldInstance(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        })
+}
+
+/// The widgets of one card; a tall card shows the next alarm too.
+struct worldCard {
+    box sit.Box
+    cities sit.Box
+    alarm sit.Box
+    tall bool
+}
+
+struct cardTick {
+    source u32
+}
+
+@threadlocal
+var ticks col.Map<cardTick> = col.NewMap<cardTick>()
+
+fn setTick(key String, source u32) void {
+    ticks.Edit(fn(&all col.Map<cardTick>) void capture(key, source) {
+        discard all.Edit(key, fn(&held cardTick) void capture(source) { held.source = source })
+    })
+}
+
+fn clockSettings() Option<gio.Settings> { sinty.SafeSettings("dev.sinty.clock") }
+
+fn newWorldInstance(size sinty.WidgetSize) sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 8)
+    box.AddCssClass("overview-widget-card")
+    box.AddCssClass("overview-world-clocks")
+    box.SetHexpand(true)
+    box.SetVexpand(true)
+    box.SetOverflow(.Hidden)
+
+    const inner = sit.NewBox(.Vertical, 8)
+    inner.SetMarginTop(12)
+    inner.SetMarginBottom(12)
+    inner.SetMarginStart(16)
+    inner.SetMarginEnd(16)
+    inner.SetVexpand(true)
+    box.Append(inner)
+
+    const cities = sit.NewBox(.Vertical, 4)
+    cities.SetVexpand(true)
+    cities.SetValign(.Center)
+    openOnClick(cities, box, "world")
+    inner.Append(cities)
+
+    const alarm = sit.NewBox(.Horizontal, 12)
+    alarm.SetValign(.Center)
+    if size.H >= 2 {
+        inner.Append(sit.NewSeparator(.Horizontal))
+        inner.Append(alarm)
+    }
+    const card = worldCard { box = box cities = cities alarm = alarm tall = size.H >= 2 }
+    followSettings(card)
+    card.refresh()
+    followTime(card)
+    box.AsWidget()
+}
+
+fn openOnClick(target sit.Widget, box sit.Box, page String) void {
+    const click = sit.NewGestureClick()
+    const shown = text.Copy(page)
+    discard click.OnReleased(fn(presses i32, x f64, y f64) void capture(box, $shown) {
+        discard presses
+        discard x
+        discard y
+        closeOverviewLater(box)
+        sinty.ActivateAppAction("dev.sinty.clock", "open-view", .Some(sinty.VariantText(shown)), true)
+    })
+    target.AddController(click)
+    target.SetCursor(sit.NewCursorFromName("pointer"))
+}
+
+fn closeOverviewLater(box sit.Box) void {
+    discard sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture(box) {
+        if box.IsAlive() && box.GetMapped() { sinty.OverviewWidgetRegistryDefault().CloseOverview() }
+        false
+    })
+}
+
+fn followSettings(card worldCard) void {
+    const settings = clockSettings() else { return }
+    for name in ["world-clocks", "alarms", "skipped-alarms"] {
+        const watch = settings.OnChanged(name, fn(key String) void capture(card) {
+            discard key
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(card) {
+                if card.box.IsAlive() { card.refresh() }
+                false
+            })
+        })
+        discard card.box.OnDestroy(fn() void capture(watch) {
+            const held = clockSettings() else { return }
+            held.Disconnect(watch)
+        })
+    }
+}
+
+/// Refreshes at the start of every minute.
+fn followTime(card worldCard) void {
+    const key = sinty.WidgetKey(card.box)
+    ticks.Edit(fn(&all col.Map<cardTick>) void capture(key) { all.Set(key, cardTick { source = 0 }) })
+    const left = 60000 - (gio.GetRealTime() / 1000) % 60000
+    const delay = u32.From(if left < 500 { 500 } else { left }) else { 500 }
+    const started = text.Copy(key)
+    const first = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(card, $started) {
+        card.refresh()
+        setTick(started, sit.AddTimeoutSeconds(sit.PriorityDefault(), 60, fn() bool capture(card) {
+            card.refresh()
+            true
+        }))
+        false
+    })
+    setTick(key, first)
+    discard card.box.OnDestroy(fn() void capture($key) {
+        const gone = ticks.Edit(fn(&all col.Map<cardTick>) Option<cardTick> capture(key) { all.Remove(key) }) else { return }
+        if gone.source != 0 { discard sit.RemoveSource(gone.source) }
+    })
+}
+
+fn number(value i64) String { format.I64(value) }
+
+fn offsetText(local gio.DateTime, other gio.DateTime) String {
+    const difference = (other.GetUtcOffset() - local.GetUtcOffset()) / minute()
+    if difference == 0 return tr("Same time")
+    const whole = if difference < 0 { 0 - difference } else { difference }
+    const hours = whole / 60
+    const minutes = whole % 60
+    const amount = if minutes == 0 { i18n.Fill1(tr("%lld h"), number(hours)) } else { i18n.Fill2(tr("%lld h %lld min"), number(hours), number(minutes)) }
+    i18n.Fill1(if difference > 0 { tr("%s ahead") } else { tr("%s behind") }, amount)
+}
+
+fn formatted(when gio.DateTime, pattern String) String {
+    const shown = when.Format(pattern) else { return "" }
+    shown
+}
+
+fn dayNumber(when gio.DateTime) i32 { when.GetYear() * 10000 + when.GetMonth() * 100 + when.GetDayOfMonth() }
+
+fn cardLabel(value String, css [String]) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetXalign(0.0)
+    for name in css { label.AddCssClass(name) }
+    label
+}
+
+fn cityRow(name String, detail String, time gio.DateTime, emphasis bool) sit.Box {
+    const row = sit.NewBox(.Horizontal, 8)
+    const words = sit.NewBox(.Vertical, 0)
+    words.SetHexpand(true)
+    words.SetValign(.Center)
+    const title = cardLabel(name, [if emphasis { "heading" } else { "body" }])
+    title.SetEllipsize(.End)
+    words.Append(title)
+    const sub = cardLabel(detail, ["caption", "dim-label"])
+    sub.SetEllipsize(.End)
+    words.Append(sub)
+    row.Append(words)
+    const clock = sit.NewLabel(formatted(time, "%H:%M"))
+    clock.AddCssClass(if emphasis { "title-2" } else { "title-3" })
+    clock.SetValign(.Center)
+    row.Append(clock)
+    row
+}
+
+fn savedZones() texts.List {
+    const settings = clockSettings() else { return texts.NewList() }
+    settings.GetStrv("world-clocks")
+}
+
+methods worldCard {
+    fn refresh(self) void {
+        sinty.ClearBox(self.cities)
+        const now = times.NowLocal()
+        self.cities.Append(cityRow(tr("Local Time"), formatted(now, tr("%A %e %B")), now, true))
+        const zones = savedZones()
+        const limit = if self.tall { 3 } else { 1 }
+        var shown = 0
+        var index = 0
+        while index < zones.Len() && shown < limit {
+            const zone = zones.At(index)
+            index += 1
+            const known = gio.NewTimeZoneIdentifier(.Some(text.Copy(zone))) else { continue }
+            const there = now.ToTimezone(known) else { continue }
+            const amount = offsetText(now, there)
+            const between = dayNumber(there) - dayNumber(now)
+            const day = if between > 0 { tr("Tomorrow") } else { if between < 0 { tr("Yesterday") } else { "" } }
+            self.cities.Append(cityRow(times.CityName(zone), if day != "" { day + ", " + amount } else { amount }, there, false))
+            shown += 1
+        }
+        if zones.Len() == 0 { self.cities.Append(cardLabel(tr("Add cities in Clock"), ["caption", "dim-label"])) }
+        const rest = zones.Len() - shown
+        if rest > 0 {
+            const more = i18n.Fill1(i18n.TrNIn("singularity-clock", "%d more city", "%d more cities", rest), format.I32(rest))
+            self.cities.Append(cardLabel(more, ["caption", "dim-label"]))
+        }
+        if self.tall { self.refreshAlarm(now) }
+    }
+
+    fn refreshAlarm(self, now gio.DateTime) void {
+        sinty.ClearBox(self.alarm)
+        const icon = sit.NewImageFromIconName("alarm-symbolic")
+        icon.SetPixelSize(20)
+        self.alarm.Append(icon)
+        const words = sit.NewBox(.Vertical, 0)
+        words.SetHexpand(true)
+        words.SetValign(.Center)
+        openOnClick(words, self.box, "alarms")
+        const title = cardLabel("", ["heading"])
+        title.SetEllipsize(.End)
+        const sub = cardLabel("", ["caption", "dim-label"])
+        sub.SetEllipsize(.End)
+        words.Append(title)
+        words.Append(sub)
+        self.alarm.Append(words)
+        const next = nextAlarm(now) else {
+            title.SetLabel(tr("No alarms"))
+            sub.SetLabel(tr("Set one in Clock"))
+            return
+        }
+        title.SetLabel(formatted(next.when, "%a") + "  " + formatted(next.when, "%H:%M"))
+        const state = if next.skipped { tr("Skipped") } else { tr("Next alarm") }
+        sub.SetLabel(if next.label != "" { state + ", " + next.label } else { state })
+        self.alarm.Append(self.skipBox(next))
+    }
+
+    fn skipBox(self, next dueAlarm) sit.Box {
+        const box = sit.NewBox(.Vertical, 2)
+        box.SetValign(.Center)
+        const toggle = sit.NewSwitch()
+        toggle.SetHalign(.Center)
+        toggle.SetActive(next.skipped)
+        toggle.SetTooltipText(tr("Skip this alarm once"))
+        const label = sit.NewLabel(tr("Skip"))
+        label.AddCssClass("caption")
+        box.Append(toggle)
+        box.Append(label)
+        const id = text.Copy(next.id)
+        const at = next.when.ToUnix()
+        discard toggle.OnActive(fn() void capture($id, at, toggle) { setSkipped(id, at, toggle.GetActive()) })
+        box
+    }
+}
+
+/// The alarm that rings first.
+struct dueAlarm {
+    id String
+    label String
+    when gio.DateTime
+    skipped bool
+}
+
+fn nextAlarm(now gio.DateTime) Option<dueAlarm> {
+    const settings = clockSettings() else { return .None }
+    const alarms = sinty.SettingsValue(settings, "alarms") else { return .None }
+    var best Option<dueAlarm> = .None
+    var index = 0
+    while index < alarms.Len() {
+        const entry = alarms.At(index)
+        index += 1
+        if !entry.At(5).Bool() continue
+        const ring = times.NextOccurrence(entry.At(1).Int32(), entry.At(2).Int32(), entry.At(3).Uint32(), now)
+        const sooner = match best {
+            Some(found): ring.Compare(found.when) < 0
+            None: true
+        }
+        if !sooner continue
+        const id = entry.At(0).Text()
+        const skipped = skippedAt(settings, id) == ring.ToUnix()
+        best = .Some(dueAlarm { id = id label = entry.At(4).Text() when = ring skipped = skipped })
+    }
+    best
+}
+
+fn skippedAt(settings gio.Settings, id String) i64 {
+    const skips = sinty.SettingsValue(settings, "skipped-alarms") else { return -1 }
+    var index = 0
+    while index < skips.Len() {
+        const entry = skips.At(index)
+        if text.Equal(entry.At(0).Text(), id) return entry.At(1).Int64()
+        index += 1
+    }
+    -1
+}
+
+/// Skips a ring of an alarm, or rings it again, and forgets the rings already past.
+fn setSkipped(id String, at i64, skip bool) void {
+    const settings = clockSettings() else { return }
+    const now = gio.GetRealTime() / 1000000
+    var builder = sinty.NewVariantBuilder("a{sx}")
+    match sinty.SettingsValue(settings, "skipped-alarms") {
+        Some(skips): {
+            var index = 0
+            while index < skips.Len() {
+                const entry = skips.At(index)
+                index += 1
+                const until = entry.At(1).Int64()
+                if text.Equal(entry.At(0).Text(), id) || until <= now continue
+                builder.AddPlainEntry(entry.At(0).Text(), sinty.VariantInt64(until))
+            }
+        }
+        None: {}
+    }
+    if skip { builder.AddPlainEntry(id, sinty.VariantInt64(at)) }
+    discard sinty.SafeSetValue(settings, "skipped-alarms", builder.End())
+}

@@ -1,0 +1,42 @@
+package clocktimes
+
+import sit.gio as gio
+import texts
+
+/// Tells whether a weekday mask holds a day; Monday is zero.
+fn HasDay(days u32, index u32) bool {
+    const first u32 = 1
+    (days & (first << index)) != 0
+}
+
+/// Returns the current local time.
+fn NowLocal() gio.DateTime {
+    const now = gio.NewDateTimeNowLocal() else { panic("the clock cannot be read") }
+    now
+}
+
+/// Returns the first time after a moment that matches an hour, a minute and a weekday mask.
+fn NextOccurrence(hour i32, minute i32, days u32, after gio.DateTime) gio.DateTime {
+    const day = gio.NewDateTimeLocal(after.GetYear(), after.GetMonth(), after.GetDayOfMonth(), 0, 0, 0.0) else {
+        return after.Clone()
+    }
+    var offset = 0
+    while offset < 8 {
+        const date = day.AddDays(offset) else { return after.Clone() }
+        offset += 1
+        const candidate = gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), hour, minute, 0.0) else {
+            continue
+        }
+        if candidate.Compare(after) <= 0 continue
+        const weekday = u32.From(candidate.GetDayOfWeek() - 1) else { 0 }
+        if days == 0 || HasDay(days, weekday) return candidate
+    }
+    const last = day.AddDays(8) else { return after.Clone() }
+    last
+}
+
+/// The city a time zone is named after.
+fn CityName(zone String) String {
+    const parts = texts.Split(zone, 47)
+    texts.Replace(parts.At(parts.Len() - 1), "_", " ")
+}

@@ -1,5 +1,6 @@
 package main
 
+import clocktimes as times
 import sinty
 import sinty.collections as col
 import sit
@@ -26,10 +27,7 @@ var worldTick u32 = 0
 
 fn worldClocks() texts.List { clockSettings().GetStrv("world-clocks") }
 
-fn cityName(zone String) String {
-    const parts = texts.Split(zone, 47)
-    texts.Replace(parts.At(parts.Len() - 1), "_", " ")
-}
+fn cityName(zone String) String { times.CityName(zone) }
 
 fn timeFormat(when gio.DateTime, pattern String) String {
     const shown = when.Format(pattern) else { return "" }

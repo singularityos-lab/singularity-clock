@@ -1,5 +1,6 @@
 package main
 
+import clocktimes as times
 import sinty.collections as col
 import sinty.i18n as i18n
 import sit.gio as gio
@@ -34,7 +35,7 @@ struct alarm implements col.Cloner<alarm> {
 
     fn daysText(self) String { daysText(self.days) }
 
-    fn nextRing(self, after gio.DateTime) gio.DateTime { nextOccurrence(self.hour, self.minute, self.days, after) }
+    fn nextRing(self, after gio.DateTime) gio.DateTime { times.NextOccurrence(self.hour, self.minute, self.days, after) }
 }
 
 fn tr(message String) String { i18n.TrIn("singularity-clock", message) }
@@ -43,7 +44,7 @@ fn padded(value i32) String { twoDigits(i64.From(value)) }
 
 fn number(value i32) String { format.I64(i64.From(value)) }
 
-fn hasDay(days u32, index u32) bool { (days & (monday() << index)) != 0 }
+fn hasDay(days u32, index u32) bool { times.HasDay(days, index) }
 
 fn daysText(days u32) String {
     if days == 0 return tr("Once")
@@ -61,27 +62,4 @@ fn daysText(days u32) String {
 }
 
 /// Returns the current local time.
-fn nowLocal() gio.DateTime {
-    const now = gio.NewDateTimeNowLocal() else { panic("the clock cannot be read") }
-    now
-}
-
-/// Returns the first time after a moment that matches an hour, a minute and a weekday mask.
-fn nextOccurrence(hour i32, minute i32, days u32, after gio.DateTime) gio.DateTime {
-    const day = gio.NewDateTimeLocal(after.GetYear(), after.GetMonth(), after.GetDayOfMonth(), 0, 0, 0.0) else {
-        return after.Clone()
-    }
-    var offset = 0
-    while offset < 8 {
-        const date = day.AddDays(offset) else { return after.Clone() }
-        offset += 1
-        const candidate = gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), hour, minute, 0.0) else {
-            continue
-        }
-        if candidate.Compare(after) <= 0 continue
-        const weekday = u32.From(candidate.GetDayOfWeek() - 1) else { 0 }
-        if days == 0 || hasDay(days, weekday) return candidate
-    }
-    const last = day.AddDays(8) else { return after.Clone() }
-    last
-}
+fn nowLocal() gio.DateTime { times.NowLocal() }

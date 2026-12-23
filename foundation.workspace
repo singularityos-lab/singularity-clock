@@ -1,2 +1,4 @@
 format foundation.workspace/v1
 member singularity-clock singularity-clock
+member clockwidget widget library
+member clocktimes clocktimes library
