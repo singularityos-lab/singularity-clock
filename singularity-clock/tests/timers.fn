@@ -6,55 +6,55 @@ fn isKind(found Option<timerKind>, id String) bool {
 }
 
 test "/timers/countdown" {
-    expect(countdownText(0) == "00:00", "countdownText(0) == '00:00'")
-    expect(countdownText(1) == "00:01", "countdownText(1) == '00:01'")
-    expect(countdownText(second()) == "00:01", "countdownText(second()) == '00:01'")
-    expect(countdownText(299 * second() + 1) == "05:00", "countdownText(299 * second() + 1) == '05:00'")
-    expect(countdownText(3723 * second()) == "1:02:03", "countdownText(3723 * second()) == '1:02:03'")
-    expect(countdownText(-5) == "00:00", "countdownText(-5) == '00:00'")
+    verify(countdownText(0) == "00:00", "countdownText(0) == '00:00'")
+    verify(countdownText(1) == "00:01", "countdownText(1) == '00:01'")
+    verify(countdownText(second()) == "00:01", "countdownText(second()) == '00:01'")
+    verify(countdownText(299 * second() + 1) == "05:00", "countdownText(299 * second() + 1) == '05:00'")
+    verify(countdownText(3723 * second()) == "1:02:03", "countdownText(3723 * second()) == '1:02:03'")
+    verify(countdownText(-5) == "00:00", "countdownText(-5) == '00:00'")
 }
 
 test "/timers/compact" {
-    expect(compactText(59 * second()) == "0:59", "compactText(59 * second()) == '0:59'")
-    expect(compactText(25 * 60 * second()) == "25:00", "compactText(25 * 60 * second()) == '25:00'")
-    expect(compactText(3600 * second()) == "1:00:00", "compactText(3600 * second()) == '1:00:00'")
+    verify(compactText(59 * second()) == "0:59", "compactText(59 * second()) == '0:59'")
+    verify(compactText(25 * 60 * second()) == "25:00", "compactText(25 * 60 * second()) == '25:00'")
+    verify(compactText(3600 * second()) == "1:00:00", "compactText(3600 * second()) == '1:00:00'")
 }
 
 test "/timers/remaining" {
-    expect(remainingTime("running", 10000, 0, 4000) == 6000, "remainingTime('running', 10000, 0, 4000) == 6000")
-    expect(remainingTime("running", 10000, 0, 12000) == 0, "remainingTime('running', 10000, 0, 12000) == 0")
-    expect(remainingTime("paused", 0, 777, 12000) == 777, "remainingTime('paused', 0, 777, 12000) == 777")
-    expect(remainingTime("idle", 10000, 777, 0) == 0, "remainingTime('idle', 10000, 777, 0) == 0")
-    expect(timeFraction(50, 100) == 0.5, "timeFraction(50, 100) == 0.5")
-    expect(timeFraction(50, 0) == 0.0, "timeFraction(50, 0) == 0.0")
-    expect(timeFraction(150, 100) == 1.0, "timeFraction(150, 100) == 1.0")
+    verify(remainingTime("running", 10000, 0, 4000) == 6000, "remainingTime('running', 10000, 0, 4000) == 6000")
+    verify(remainingTime("running", 10000, 0, 12000) == 0, "remainingTime('running', 10000, 0, 12000) == 0")
+    verify(remainingTime("paused", 0, 777, 12000) == 777, "remainingTime('paused', 0, 777, 12000) == 777")
+    verify(remainingTime("idle", 10000, 777, 0) == 0, "remainingTime('idle', 10000, 777, 0) == 0")
+    verify(timeFraction(50, 100) == 0.5, "timeFraction(50, 100) == 0.5")
+    verify(timeFraction(50, 0) == 0.0, "timeFraction(50, 0) == 0.0")
+    verify(timeFraction(150, 100) == 1.0, "timeFraction(150, 100) == 1.0")
 }
 
 test "/timers/kinds" {
     for id in ["timer", "focus", "short-break", "long-break"] {
-        expect(timerKindOf(id).id() == id, "timerKindOf(id).id() == id")
+        verify(timerKindOf(id).id() == id, "timerKindOf(id).id() == id")
     }
-    expect(timerKindOf("bogus").id() == "timer", "timerKindOf('bogus').id() == 'timer'")
-    expect(!timerKindOf("timer").isPomodoro(), "!timerKindOf('timer').isPomodoro()")
-    expect(timerKindOf("long-break").isBreak(), "timerKindOf('long-break').isBreak()")
-    expect(!timerKindOf("focus").isBreak(), "!timerKindOf('focus').isBreak()")
+    verify(timerKindOf("bogus").id() == "timer", "timerKindOf('bogus').id() == 'timer'")
+    verify(!timerKindOf("timer").isPomodoro(), "!timerKindOf('timer').isPomodoro()")
+    verify(timerKindOf("long-break").isBreak(), "timerKindOf('long-break').isBreak()")
+    verify(!timerKindOf("focus").isBreak(), "!timerKindOf('focus').isBreak()")
 }
 
 test "/timers/pomodoro" {
     var cycle = newPomodoroCycle()
-    expect(cycle.minutesFor(.Focus) == 25, "cycle.minutesFor(.Focus) == 25")
-    expect(cycle.minutesFor(.ShortBreak) == 5, "cycle.minutesFor(.ShortBreak) == 5")
-    expect(cycle.minutesFor(.LongBreak) == 15, "cycle.minutesFor(.LongBreak) == 15")
-    expect(cycle.nextAfter(.Timer).IsNone(), "cycle.nextAfter(.Timer).IsNone()")
-    expect(cycle.nextAfter(.ShortBreak).IsNone(), "cycle.nextAfter(.ShortBreak).IsNone()")
+    verify(cycle.minutesFor(.Focus) == 25, "cycle.minutesFor(.Focus) == 25")
+    verify(cycle.minutesFor(.ShortBreak) == 5, "cycle.minutesFor(.ShortBreak) == 5")
+    verify(cycle.minutesFor(.LongBreak) == 15, "cycle.minutesFor(.LongBreak) == 15")
+    verify(cycle.nextAfter(.Timer).IsNone(), "cycle.nextAfter(.Timer).IsNone()")
+    verify(cycle.nextAfter(.ShortBreak).IsNone(), "cycle.nextAfter(.ShortBreak).IsNone()")
     var round = 1
     while round <= 8 {
-        expect(isKind(cycle.nextAfter(.Focus), if round % 4 == 0 { "long-break" } else { "short-break" }), "isKind(cycle.nextAfter(.Focus), if round % 4 == 0 { 'long-break' } else { 'short-break' })")
+        verify(isKind(cycle.nextAfter(.Focus), if round % 4 == 0 { "long-break" } else { "short-break" }), "isKind(cycle.nextAfter(.Focus), if round % 4 == 0 { 'long-break' } else { 'short-break' })")
         round += 1
     }
-    expect(cycle.completed == 8, "cycle.completed == 8")
+    verify(cycle.completed == 8, "cycle.completed == 8")
     cycle.reset()
-    expect(cycle.completed == 0, "cycle.completed == 0")
+    verify(cycle.completed == 0, "cycle.completed == 0")
     cycle.roundsBeforeLongBreak = 0
-    expect(isKind(cycle.nextAfter(.Focus), "long-break"), "isKind(cycle.nextAfter(.Focus), 'long-break')")
+    verify(isKind(cycle.nextAfter(.Focus), "long-break"), "isKind(cycle.nextAfter(.Focus), 'long-break')")
 }

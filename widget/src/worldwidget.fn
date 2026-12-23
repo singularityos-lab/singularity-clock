@@ -132,7 +132,8 @@ fn followSettings(card worldCard) void {
 fn followTime(card worldCard) void {
     const key = sinty.WidgetKey(card.box)
     ticks.Edit(fn(&all col.Map<cardTick>) void capture(key) { all.Set(key, cardTick { source = 0 }) })
-    const left = 60000 - (gio.GetRealTime() / 1000) % 60000
+    const passed i64 = (gio.GetRealTime() / 1000) % 60000
+    const left i64 = i64.From(60000) - passed
     const delay = u32.From(if left < 500 { 500 } else { left }) else { 500 }
     const started = text.Copy(key)
     const first = sit.AddTimeout(sit.PriorityDefault(), delay, fn() bool capture(card, $started) {
@@ -155,7 +156,7 @@ fn number(value i64) String { format.I64(value) }
 fn offsetText(local gio.DateTime, other gio.DateTime) String {
     const difference = (other.GetUtcOffset() - local.GetUtcOffset()) / minute()
     if difference == 0 return tr("Same time")
-    const whole = if difference < 0 { 0 - difference } else { difference }
+    const whole i64 = if difference < 0 { difference * -1 } else { difference }
     const hours = whole / 60
     const minutes = whole % 60
     const amount = if minutes == 0 { i18n.Fill1(tr("%lld h"), number(hours)) } else { i18n.Fill2(tr("%lld h %lld min"), number(hours), number(minutes)) }
