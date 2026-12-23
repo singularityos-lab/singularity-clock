@@ -1,0 +1,546 @@
+package main
+
+import gvariant
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs
+import std.text
+import texts
+
+struct clockState {
+    host Option<sinty.AppHost>
+    settings Option<gio.Settings>
+    window Option<clockWindow>
+    timerState Option<sit.SimpleAction>
+    pomodoro pomodoroCycle
+    held bool
+}
+
+@threadlocal
+var clock clockState = clockState {
+    host = .None settings = .None window = .None timerState = .None pomodoro = newPomodoroCycle() held = false
+}
+
+fn clockId() String { "dev.sinty.clock" }
+
+fn keepHost(host sinty.AppHost) void {
+    const kept = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    clock.Edit(fn(&held clockState) void capture($kept) { held.host = .Some(kept) })
+}
+
+fn clockHost() sinty.AppHost {
+    const host = clock.With(fn(held clockState) Option<sinty.AppHost> {
+        match held.host {
+            Some(found): .Some(sinty.AppHost { Application = sinty.ApplicationHandle(found.Application) })
+            None: .None
+        }
+    }) else { panic("Clock is not running") }
+    host
+}
+
+fn clockSettings() gio.Settings {
+    const settings = clock.With(fn(held clockState) Option<gio.Settings> {
+        match held.settings {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    }) else { panic("the settings of Clock are missing") }
+    settings
+}
+
+fn currentWindow() Option<clockWindow> { clock.With(fn(held clockState) Option<clockWindow> { held.window }) }
+
+fn completedSessions() i32 { clock.With(fn(held clockState) i32 { held.pomodoro.completed }) }
+
+fn resetSessions() void { clock.Edit(fn(&held clockState) void { held.pomodoro.reset() }) }
+
+fn sessionMinutes(kind timerKind) i32 {
+    clock.With(fn(held clockState) i32 capture(kind) { held.pomodoro.minutesFor(kind) })
+}
+
+fn readPomodoroMinutes() void {
+    const settings = clockSettings()
+    const focus = settings.GetInt("pomodoro-focus-minutes")
+    const short = settings.GetInt("pomodoro-short-break-minutes")
+    const long = settings.GetInt("pomodoro-long-break-minutes")
+    clock.Edit(fn(&held clockState) void capture(focus, short, long) {
+        held.pomodoro.focusMinutes = focus
+        held.pomodoro.shortBreakMinutes = short
+        held.pomodoro.longBreakMinutes = long
+    })
+}
+
+fn startTimer(seconds i32) void {
+    if seconds <= 0 return
+    resetSessions()
+    discard clockSettings().SetInt("timer-seconds", seconds)
+    startCountdown(i64.From(seconds), .Timer)
+    syncTimerState()
+}
+
+fn startPomodoro() void {
+    stopRinging()
+    resetSessions()
+    startCountdown(i64.From(sessionMinutes(.Focus)) * 60, .Focus)
+    syncTimerState()
+}
+
+fn cancelTimer() void {
+    resetSessions()
+    stopTimer()
+}
+
+fn toggleTimer() void {
+    if timerPaused() {
+        resumeTimer()
+        return
+    }
+    pauseTimer()
+}
+
+fn toggleStopwatch() void {
+    if stopwatchRunning() {
+        stopStopwatch()
+        return
+    }
+    startStopwatch()
+}
+
+fn finishTimer() void {
+    const kind = currentTimerKind()
+    emitTimerFinished(kind)
+    const next = clock.Edit(fn(&held clockState) Option<timerKind> capture(kind) { held.pomodoro.nextAfter(kind) })
+    match next {
+        Some(pause): {
+            const minutes = sessionMinutes(pause)
+            startCountdown(i64.From(minutes) * 60, pause)
+            syncTimerState()
+            const body = i18n.TrNIn("singularity-clock", "Take a break for %d minute", "Take a break for %d minutes", minutes)
+            ring("timer", tr("Focus Session Done"), i18n.Fill1(body, number(minutes)), false, 1)
+            return
+        }
+        None: {}
+    }
+    if kind.isBreak() {
+        ring("timer", tr("Break Is Over"), tr("Next focus session is ready"), false, 1)
+        return
+    }
+    ring("timer", tr("Timer"), tr("Time is up"), false, clockSettings().GetInt("ring-minutes"))
+}
+
+fn timerStateValue() gvariant.Variant {
+    const entry = currentTimer()
+    var builder = gvariant.NewTuple()
+    builder.Add(gvariant.String(entry.state))
+    builder.Add(gvariant.Int64(entry.endTime))
+    builder.Add(gvariant.Int64(entry.remaining))
+    builder.Add(gvariant.Int64(entry.duration))
+    builder.Tuple()
+}
+
+fn syncTimerState() void {
+    match clock.With(fn(held clockState) Option<sit.SimpleAction> { held.timerState }) {
+        Some(command): command.SetState(timerStateValue())
+        None: {}
+    }
+    emitTimerChanged()
+}
+
+fn enableCommand(name String, enabled bool) void {
+    const command = clockHost().Application.Native.LookupAction(name) else { return }
+    command.SetEnabled(enabled)
+}
+
+fn syncTimerActions() void {
+    const counting = timerRunning() || timerPaused()
+    enableCommand("stopwatch-lap", stopwatchRunning())
+    enableCommand("stopwatch-reset", !stopwatchRunning() && stopwatchElapsed() > 0)
+    enableCommand("timer-pause", counting)
+    enableCommand("timer-cancel", counting)
+}
+
+/// Keeps the application alive while something may ring.
+fn updateHold() void {
+    const needed = anyAlarmEnabled() || timerRunning() || stopwatchRunning() || ringingId() != ""
+    const changed = clock.Edit(fn(&held clockState) bool capture(needed) {
+        const different = held.held != needed
+        held.held = needed
+        different
+    })
+    if !changed return
+    if needed {
+        clockHost().Hold()
+    } else {
+        clockHost().Release()
+    }
+}
+
+/// Starts Clock in the background at login once there is an alarm.
+fn ensureAutostart() void {
+    if listAlarms().Len() == 0 return
+    const directory = gio.XdgUserConfigDir() + "/autostart"
+    const path = directory + "/dev.sinty.clock-alarms.desktop"
+    const present = fs.Exists(path) else { false }
+    if present return
+    const program = match gio.FileReadLink("/proc/self/exe") {
+        Ok(found): found
+        Err(problem): {
+            discard problem
+            "singularity-clock"
+        }
+    }
+    var entry = keyfile.New()
+    const group = "Desktop Entry"
+    discard entry.SetString(group, "Type", "Application")
+    discard entry.SetString(group, "Name", tr("Clock Alarms"))
+    discard entry.SetString(group, "Comment", tr("Ring alarms and timers while Clock is closed"))
+    discard entry.SetString(group, "Exec", gio.ShellQuote(program) + " --background")
+    discard entry.SetString(group, "Icon", "dev.sinty.clock")
+    if !system.EnsureDirectory(directory) {
+        sit.Warning("", "Clock: cannot register alarms at login: " + directory + " cannot be created")
+        return
+    }
+    fs.WriteTextAtomic(path, entry.Text(), 65536) else {
+        sit.Warning("", "Clock: cannot register alarms at login: " + path + " cannot be written")
+        return
+    }
+}
+
+fn ringAlarm(item alarm) void {
+    const title = if item.label != "" { text.Copy(item.label) } else { tr("Alarm") }
+    ring(item.id, title, item.timeText(), true, clockSettings().GetInt("ring-minutes"))
+}
+
+/// Starts the action another application attached to an alarm.
+fn runAlarmAction(item alarm) bool {
+    const actions = sinty.SettingsValue(clockSettings(), "alarm-actions") else { return false }
+    const found = actions.Lookup(item.id) else { return false }
+    if found.TypeString() != "(sss)" return false
+    const target = found.At(0).Text()
+    const name = found.At(1).Text()
+    if name == "" || !sit.ApplicationIdIsValid(target) return false
+    const bus = clockHost().Application.Bus() else { return false }
+    const path = "/" + texts.Replace(texts.Replace(target, ".", "/"), "-", "_")
+    var parameters = sinty.NewVariantBuilder("av")
+    parameters.Add(sinty.VariantBoxed(sinty.VariantText(found.At(2).Text())))
+    var platform = sinty.NewVariantBuilder("a{sv}")
+    clockHost().Hold()
+    const fallback = item.Clone()
+    const called = text.Copy(target)
+    bus.Call(target, path, "org.freedesktop.Application", "ActivateAction",
+        sinty.VariantTuple3(sinty.VariantText(name), parameters.End(), platform.End()), 20000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($fallback, $called) {
+            if reply.IsNone() {
+                sit.Warning("", "Clock: cannot start the alarm in " + called + ": " + problem)
+                ringAlarm(fallback)
+            }
+            clockHost().Release()
+        })
+    true
+}
+
+fn showWindow() clockWindow {
+    match currentWindow() {
+        Some(found): {
+            found.window.Present()
+            return found
+        }
+        None: {}
+    }
+    const made = newClockWindow(clockHost())
+    adoptWindow(made)
+    made.window.Present()
+    made
+}
+
+fn adoptWindow(made clockWindow) void {
+    clock.Edit(fn(&held clockState) void capture(made) { held.window = .Some(made) })
+    const native = made.window.Window
+    discard native.OnDestroy(fn() void capture(native) {
+        clock.Edit(fn(&held clockState) void capture(native) {
+            const same = match held.window {
+                Some(found): sameWidget(found.window.Window.Id(), native.Id())
+                None: false
+            }
+            if same { held.window = .None }
+        })
+    })
+}
+
+fn showPage(page String) void {
+    const window = currentWindow() else { return }
+    if page == "new-alarm" {
+        window.newAlarm()
+        return
+    }
+    window.show(page)
+}
+
+struct pendingPage {
+    page String
+    fallback u32
+}
+
+@threadlocal
+var awaited col.Map<pendingPage> = col.NewMap<pendingPage>()
+
+fn showAwaited() void {
+    const waiting = awaited.Edit(fn(&held col.Map<pendingPage>) Option<pendingPage> { held.Remove("next") }) else { return }
+    if waiting.fallback != 0 { discard sit.RemoveSource(waiting.fallback) }
+    showPage(waiting.page)
+}
+
+/// Shows the window and, once it is active, one of its pages.
+fn openView(page String) void {
+    const window = showWindow().window.Window
+    if window.IsActive() {
+        showPage(page)
+        return
+    }
+    const fallback = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool {
+        awaited.Edit(fn(&held col.Map<pendingPage>) void {
+            discard held.Edit("next", fn(&waiting pendingPage) void { waiting.fallback = 0 })
+        })
+        showAwaited()
+        false
+    })
+    const wanted = text.Copy(page)
+    awaited.Edit(fn(&held col.Map<pendingPage>) void capture($wanted, fallback) {
+        held.Set("next", pendingPage { page = text.Copy(wanted) fallback = fallback })
+    })
+    discard window.OnNotify("is-active", fn() void capture(window) { if window.IsActive() { showAwaited() } })
+}
+
+fn clockMenu() sit.Menu {
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("New Alarm…"), "win.new-alarm"),
+        sinty.NewMenuLine(tr("Add City…"), "win.add-city")
+    ]))
+    file.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Close Window"), "win.close"),
+        sinty.NewMenuLine(tr("Quit"), "app.quit")
+    ]))
+    const menu = sit.NewMenu()
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    menu.AppendSubmenu(.Some(tr("Edit")), sinty.MenuOf([sinty.NewMenuLine(tr("Settings"), "app.settings")]))
+    menu.AppendSubmenu(.Some(tr("View")), sinty.MenuOf([
+        sinty.NewMenuLine(tr("Alarms"), "win.view::alarms"),
+        sinty.NewMenuLine(tr("World"), "win.view::world"),
+        sinty.NewMenuLine(tr("Stopwatch"), "win.view::stopwatch"),
+        sinty.NewMenuLine(tr("Timer"), "win.view::timer")
+    ]))
+    menu.AppendSubmenu(.Some(tr("Stopwatch")), sinty.MenuOf([
+        sinty.NewMenuLine(tr("Start or Stop"), "app.stopwatch-toggle"),
+        sinty.NewMenuLine(tr("Lap"), "app.stopwatch-lap"),
+        sinty.NewMenuLine(tr("Reset"), "app.stopwatch-reset")
+    ]))
+    menu.AppendSubmenu(.Some(tr("Timer")), sinty.MenuOf([
+        sinty.NewMenuLine(tr("Pause or Resume"), "app.timer-pause"),
+        sinty.NewMenuLine(tr("Cancel Timer"), "app.timer-cancel")
+    ]))
+    menu
+}
+
+fn addClockCommands(host sinty.AppHost) void {
+    discard host.AddCommand("quit", fn() void { sinty.QuitApplication() })
+    discard host.AddValueCommand("stop-ringing", "s", fn(value sinty.Variant) void {
+        discard value
+        stopRinging()
+    })
+    discard host.AddValueCommand("snooze", "s", fn(value sinty.Variant) void {
+        stopRinging()
+        snoozeAlarm(value.Text(), clockSettings().GetInt("snooze-minutes"))
+    })
+    discard host.AddCommand("show", fn() void { discard showWindow() })
+    discard host.AddCommand("settings", fn() void {
+        if !sinty.OpenAppSettings(clockId()) { sit.Warning("", "Failed to open settings") }
+    })
+    discard host.AddCommand("stopwatch-toggle", fn() void { toggleStopwatch() })
+    discard host.AddCommand("stopwatch-lap", fn() void { if stopwatchRunning() { lapStopwatch() } })
+    discard host.AddCommand("stopwatch-reset", fn() void { resetStopwatch() })
+    discard host.AddCommand("timer-pause", fn() void { toggleTimer() })
+    discard host.AddCommand("timer-cancel", fn() void { cancelTimer() })
+    discard host.AddValueCommand("timer-start", "i", fn(value sinty.Variant) void { startTimer(value.Int32()) })
+    discard host.AddCommand("pomodoro-start", fn() void { startPomodoro() })
+    discard host.AddValueCommand("open-view", "s", fn(value sinty.Variant) void { openView(value.Text()) })
+
+    const native = host.Application.Native
+    const state = sit.NewSimpleActionStateful("timer-state", .None, timerStateValue())
+    state.SetEnabled(false)
+    native.AddAction(state)
+    clock.Edit(fn(&held clockState) void capture(state) { held.timerState = .Some(state) })
+
+    native.SetAccelsForAction("app.settings", ["<Control>comma"])
+    native.SetAccelsForAction("win.close", ["<Control>w"])
+    native.SetAccelsForAction("win.view::alarms", ["<Control>1"])
+    native.SetAccelsForAction("win.view::world", ["<Control>2"])
+    native.SetAccelsForAction("win.view::stopwatch", ["<Control>3"])
+    native.SetAccelsForAction("win.view::timer", ["<Control>4"])
+    native.SetAccelsForAction("win.new-alarm", ["<Control>n"])
+}
+
+fn setupStyles() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(clockCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 2)
+}
+
+struct clockApp implements sinty.AppState<clockApp> {
+    held bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        setupStyles()
+        const settings = sinty.AppSettings("dev.sinty.clock") else { panic("the settings schema of Clock is not installed") }
+        const kept = settings.Share()
+        clock.Edit(fn(&held clockState) void capture(kept) { held.settings = .Some(kept.Share()) })
+        openAlarms(settings)
+        installIntents(host)
+
+        discard alarmRinging().Connect(fn(item alarm) void { if !runAlarmAction(item) { ringAlarm(item) } })
+        discard timerFinished().Connect(fn() void { finishTimer() })
+        readPomodoroMinutes()
+        for key in ["pomodoro-focus-minutes", "pomodoro-short-break-minutes", "pomodoro-long-break-minutes"] {
+            discard settings.OnChanged(key, fn(changed String) void {
+                discard changed
+                readPomodoroMinutes()
+            })
+        }
+        discard alarmsChanged().Connect(fn() void {
+            updateHold()
+            ensureAutostart()
+        })
+        discard stopwatchRunningChanged().Connect(fn() void {
+            updateHold()
+            syncTimerActions()
+        })
+        addClockCommands(host)
+        discard timerRunningChanged().Connect(fn() void {
+            updateHold()
+            syncTimerState()
+            syncTimerActions()
+        })
+        discard timerPausedChanged().Connect(fn() void {
+            syncTimerState()
+            syncTimerActions()
+        })
+        discard lapsChanged().Connect(fn() void { syncTimerActions() })
+        host.Application.SetMenubar(clockMenu())
+        syncTimerActions()
+        updateHold()
+        ensureAutostart()
+
+        const bus = host.Application.Bus() else { return }
+        exportTimers(bus, host.Application.ObjectPath())
+        startDockStatus(bus)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        discard directory
+        if arguments.Contains("--new-timer") {
+            openView("timer")
+            return .None
+        }
+        if arguments.Contains("--new-alarm") {
+            openView("new-alarm")
+            return .None
+        }
+        if arguments.Contains("--stopwatch") {
+            openView("stopwatch")
+            return .None
+        }
+        if arguments.Contains("--background") return .None
+        .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+
+    fn Shutdown(&self) void {
+        stopDockStatus()
+        withdrawTimers()
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<clockApp> {
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<clockApp>("clock-1")
+        sinty.SingleTaskPlan<clockApp>("clock-1", "window", .Shell,
+            fn(&state clockApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                context.SetWindow(.Some(showWindow().window.Window))
+                .Ok
+            })
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void { discard showWindow() }
+
+    fn SaveModel(&self) sinty.Variant {
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.AddEntry("stopwatch", saveStopwatchState())
+        model.AddEntry("timer", saveTimerState())
+        model.AddEntry("pomodoro", sinty.VariantInt32(completedSessions()))
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        match model.Lookup("stopwatch") {
+            Some(found): { if found.Is("(bxxxax)") { restoreStopwatchState(found) } }
+            None: {}
+        }
+        match model.Lookup("pomodoro") {
+            Some(found): {
+                const count = found.Int32()
+                if found.Is("i") { clock.Edit(fn(&held clockState) void capture(count) { held.pomodoro.restore(count) }) }
+            }
+            None: {}
+        }
+        match model.Lookup("timer") {
+            Some(found): { if found.Is("(sbbxxx)") { restoreTimerState(found) } }
+            None: {}
+        }
+        syncTimerState()
+        syncTimerActions()
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        const present = currentWindow() else { return "" }
+        if sameWidget(present.window.Window.Id(), window.Id()) return "clock"
+        ""
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        var empty = sinty.NewVariantBuilder("a{sv}")
+        empty.End()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        discard data
+        if kind != "clock" return .None
+        match currentWindow() {
+            Some(found): found.window.Window.Destroy()
+            None: {}
+        }
+        const made = newClockWindow(clockHost())
+        adoptWindow(made)
+        .Some(made.window.Window)
+    }
+}
+
+fn clockCss() String {
+    ".clock-view { padding: 24px; }\n" +
+    ".clock-hero { font-size: 64px; font-weight: 300; font-feature-settings: \"tnum\"; }\n" +
+    ".clock-hero-long { font-size: 44px; }\n" +
+    ".singularity-app:not(.ssd-mode) .clock-pages > * { padding-top: 44px; }\n" +
+    ".clock-hero-caption { opacity: 0.6; }\n" +
+    ".clock-alarm-row .title, .clock-city-time { font-size: 26px; font-weight: 300; font-feature-settings: \"tnum\"; }\n" +
+    ".clock-alarm-row.disabled .title { opacity: 0.45; }\n" +
+    ".clock-day-toggle { min-width: 40px; min-height: 40px; border-radius: 999px; padding: 0; }\n" +
+    ".clock-lap-time { font-feature-settings: \"tnum\"; }\n"
+}
+
+fn sameWidget(first sit.WidgetId, second sit.WidgetId) bool {
+    first.Slot == second.Slot && first.Generation == second.Generation
+}

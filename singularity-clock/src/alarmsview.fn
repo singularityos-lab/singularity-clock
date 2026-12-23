@@ -1,0 +1,189 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.format
+import std.text
+import texts
+
+struct alarmsView {
+    root sit.Box
+    content sit.Stack
+    group sinty.PreferencesGroup
+
+    fn addAlarm(self) void { openAlarmDialog(self.root, .None) }
+
+    fn rebuild(self) void {
+        self.group.Clear()
+        const alarms = listAlarms()
+        const root = self.root
+        const group = self.group
+        alarms.Each(fn(index i32, item alarm) void capture(root, group) {
+            discard index
+            group.AddRow(alarmRow(root, item).AsWidget())
+        })
+        self.content.SetVisibleChildName(if alarms.Len() == 0 { "empty" } else { "list" })
+    }
+}
+
+fn newAlarmsView() alarmsView {
+    const root = sit.NewBox(.Vertical, 0)
+    const content = sit.NewStack()
+    content.SetVexpand(true)
+
+    const empty = sinty.NewWelcomePage("dev.sinty.clock", tr("No Alarms"), tr("Alarms ring with Clock closed"))
+    empty.SetSection(true)
+    empty.AddAction("dev.sinty.clock", tr("New Alarm"), tr("Choose a time, the days it repeats and a label"),
+        fn() void capture(root) { openAlarmDialog(root, .None) })
+    discard content.AddNamed(empty.Root, "empty")
+
+    const group = sinty.NewPreferencesGroup("")
+    const list = sit.NewBox(.Vertical, 0)
+    list.AddCssClass("clock-view")
+    list.Append(group.Root)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(list)
+    discard content.AddNamed(scroll, "list")
+    root.Append(content)
+
+    const panel = alarmsView { root = root content = content group = group }
+    const watch = alarmsChanged().Connect(fn() void capture(panel) { panel.rebuild() })
+    discard root.OnDestroy(fn() void capture(watch) { alarmsChanged().Disconnect(watch) })
+    panel.rebuild()
+    panel
+}
+
+fn flatButton(icon String, tooltip String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.SetValign(.Center)
+    button.SetTooltipText(tooltip)
+    button
+}
+
+fn alarmRow(root sit.Box, item alarm) sinty.ActionRow {
+    var subtitle = item.daysText()
+    if item.label != "" { subtitle = subtitle + "  ·  " + item.label }
+    if item.enabled && alarmSkipped(item, item.nextRing(nowLocal())) {
+        subtitle = i18n.Fill1(tr("%s  ·  Next ring skipped"), subtitle)
+    }
+    const row = sinty.NewActionRow(item.timeText(), subtitle)
+    row.Row.AddCssClass("clock-alarm-row")
+    if !item.enabled { row.Row.AddCssClass("disabled") }
+
+    const toggle = sit.NewSwitch()
+    toggle.SetValign(.Center)
+    toggle.SetActive(item.enabled)
+    const switched = item.Clone()
+    discard toggle.OnActive(fn() void capture(toggle, $switched) {
+        const active = toggle.GetActive()
+        const found = findAlarm(switched.id) else { return }
+        var changed = found
+        if changed.enabled == active return
+        changed.enabled = active
+        updateAlarm(changed)
+    })
+
+    const change = flatButton("document-edit-symbolic", tr("Edit"))
+    const edited = item.Clone()
+    discard change.OnClicked(fn() void capture(root, $edited) { openAlarmDialog(root, .Some(edited.Clone())) })
+
+    const remove = flatButton("user-trash-symbolic", tr("Delete"))
+    const id = text.Copy(item.id)
+    discard remove.OnClicked(fn() void capture($id) { removeAlarm(id) })
+
+    row.AddSuffix(change)
+    row.AddSuffix(remove)
+    row.AddSuffix(toggle)
+    row
+}
+
+fn openAlarmDialog(root sit.Box, $existing Option<alarm>) void {
+    const parent = parentWindow(root)
+    const title = if existing.IsNone() { tr("New Alarm") } else { tr("Edit Alarm") }
+    const dialog = sinty.NewApplicationDialog(.Some(clockHost().Application.Native), title, 380, true)
+    match parent {
+        Some(found): dialog.Window.SetTransientFor(found)
+        None: {}
+    }
+
+    var time = "07:00"
+    var days u32 = 0
+    var label = ""
+    var id = ""
+    match existing {
+        Some(item): {
+            time = item.timeText()
+            days = item.days
+            label = text.Copy(item.label)
+            id = text.Copy(item.id)
+        }
+        None: {}
+    }
+
+    const body = sit.NewBox(.Vertical, 16)
+    body.SetMarginTop(12)
+    body.SetMarginBottom(16)
+    body.SetMarginStart(20)
+    body.SetMarginEnd(20)
+
+    const picker = sinty.NewTimePicker(time)
+    picker.Root.SetHalign(.Center)
+    body.Append(picker.Root)
+
+    const row = sit.NewBox(.Horizontal, 6)
+    row.SetHalign(.Center)
+    var buttons = col.NewVec<sit.ToggleButton>()
+    var index u32 = 0
+    for name in [tr("M"), tr("T"), tr("W"), tr("T"), tr("F"), tr("S"), tr("S")] {
+        const toggle = sit.NewToggleButtonWithLabel(name)
+        toggle.AddCssClass("clock-day-toggle")
+        toggle.SetActive(hasDay(days, index))
+        row.Append(toggle)
+        buttons.Push(toggle)
+        index += 1
+    }
+    body.Append(row)
+
+    const entry = sinty.NewEntryRow(tr("Label"), "")
+    entry.SetText(label)
+    const details = sinty.NewPreferencesGroup("")
+    details.AddRow(entry.AsWidget())
+    body.Append(details.Root)
+
+    const actions = sit.NewBox(.Horizontal, 8)
+    actions.SetHalign(.End)
+    const cancel = sit.NewButtonWithLabel(tr("Cancel"))
+    discard cancel.OnClicked(fn() void capture(dialog) { dialog.CloseDialog() })
+    dialog.SetCancelButton(cancel)
+    const save = sit.NewButtonWithLabel(tr("Save"))
+    save.AddCssClass("suggested-action")
+    discard save.OnClicked(fn() void capture(dialog, picker, entry, $buttons, $id) {
+        var picked u32 = 0
+        buttons.Each(fn(at i32, toggle sit.ToggleButton) void capture(&picked) {
+            const shift = u32.From(at) else { 0 }
+            if toggle.GetActive() { picked = picked | (monday() << shift) }
+        })
+        saveAlarm(id, picker.Hour(), picker.Minute(), picked, texts.Trim(entry.Text()))
+        dialog.CloseDialog()
+    })
+    actions.Append(cancel)
+    actions.Append(save)
+    body.Append(actions)
+
+    dialog.Content.Append(body)
+    dialog.OpenDialog()
+}
+
+fn saveAlarm(id String, hour i32, minute i32, days u32, label String) void {
+    if text.IsEmpty(id) {
+        discard addAlarm(hour, minute, days, label)
+        return
+    }
+    updateAlarm(alarm {
+        id = text.Copy(id) hour = hour minute = minute days = days label = text.Copy(label) enabled = true
+    })
+}

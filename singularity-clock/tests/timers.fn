@@ -1,0 +1,60 @@
+package main
+
+fn isKind(found Option<timerKind>, id String) bool {
+    const kind = found else { return false }
+    kind.id() == id
+}
+
+test "/timers/countdown" {
+    assert(countdownText(0) == "00:00")
+    assert(countdownText(1) == "00:01")
+    assert(countdownText(second()) == "00:01")
+    assert(countdownText(299 * second() + 1) == "05:00")
+    assert(countdownText(3723 * second()) == "1:02:03")
+    assert(countdownText(-5) == "00:00")
+}
+
+test "/timers/compact" {
+    assert(compactText(59 * second()) == "0:59")
+    assert(compactText(25 * 60 * second()) == "25:00")
+    assert(compactText(3600 * second()) == "1:00:00")
+}
+
+test "/timers/remaining" {
+    assert(remainingTime("running", 10000, 0, 4000) == 6000)
+    assert(remainingTime("running", 10000, 0, 12000) == 0)
+    assert(remainingTime("paused", 0, 777, 12000) == 777)
+    assert(remainingTime("idle", 10000, 777, 0) == 0)
+    assert(timeFraction(50, 100) == 0.5)
+    assert(timeFraction(50, 0) == 0.0)
+    assert(timeFraction(150, 100) == 1.0)
+}
+
+test "/timers/kinds" {
+    for id in ["timer", "focus", "short-break", "long-break"] {
+        assert(timerKindOf(id).id() == id)
+    }
+    assert(timerKindOf("bogus").id() == "timer")
+    assert(!timerKindOf("timer").isPomodoro())
+    assert(timerKindOf("long-break").isBreak())
+    assert(!timerKindOf("focus").isBreak())
+}
+
+test "/timers/pomodoro" {
+    var cycle = newPomodoroCycle()
+    assert(cycle.minutesFor(.Focus) == 25)
+    assert(cycle.minutesFor(.ShortBreak) == 5)
+    assert(cycle.minutesFor(.LongBreak) == 15)
+    assert(cycle.nextAfter(.Timer).IsNone())
+    assert(cycle.nextAfter(.ShortBreak).IsNone())
+    var round = 1
+    while round <= 8 {
+        assert(isKind(cycle.nextAfter(.Focus), if round % 4 == 0 { "long-break" } else { "short-break" }))
+        round += 1
+    }
+    assert(cycle.completed == 8)
+    cycle.reset()
+    assert(cycle.completed == 0)
+    cycle.roundsBeforeLongBreak = 0
+    assert(isKind(cycle.nextAfter(.Focus), "long-break"))
+}

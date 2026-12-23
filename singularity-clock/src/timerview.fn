@@ -1,0 +1,147 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import std.text
+
+struct timerView {
+    root sit.Box
+    pages sit.Stack
+    picker sinty.TimePicker
+    start sit.Button
+    progress sinty.CircularProgress
+    remaining sit.Label
+    pause sit.Button
+    phase sit.Label
+
+    fn pickedSeconds(self) i32 { self.picker.Hour() * 3600 + self.picker.Minute() * 60 }
+
+    fn updateStart(self) void { self.start.SetSensitive(self.pickedSeconds() > 0) }
+
+    fn updatePage(self) void {
+        self.pages.SetVisibleChildName(if timerRunning() || timerPaused() { "running" } else { "setup" })
+        self.updateRunning()
+    }
+
+    fn updateRunning(self) void {
+        const shown = stopwatchText(timerRemaining() + second() - 1, false)
+        self.progress.SetFraction(timerFraction())
+        self.remaining.SetLabel(shown)
+        if text.ByteLen(shown) > 5 {
+            self.remaining.AddCssClass("clock-hero-long")
+        } else {
+            self.remaining.RemoveCssClass("clock-hero-long")
+        }
+        self.pause.SetLabel(if timerPaused() { tr("Resume") } else { tr("Pause") })
+        const kind = currentTimerKind()
+        self.phase.SetVisible(kind.isPomodoro())
+        match kind {
+            Focus: self.phase.SetLabel(i18n.Fill1(tr("Focus, session %d"), number(completedSessions() + 1)))
+            ShortBreak: self.phase.SetLabel(tr("Short Break"))
+            LongBreak: self.phase.SetLabel(tr("Long Break"))
+            Timer: {}
+        }
+        if !timerRunning() && !timerPaused() { self.pages.SetVisibleChildName("setup") }
+    }
+}
+
+/// The part of the timer that is left, from 0 to 1.
+fn timerFraction() f64 { timeFraction(timerRemaining(), timerDuration()) }
+
+fn newTimerView() timerView {
+    const root = sit.NewBox(.Vertical, 0)
+    const pages = sit.NewStack()
+    pages.SetTransitionType(.Crossfade)
+    pages.SetVexpand(true)
+
+    const setup = sit.NewBox(.Vertical, 24)
+    setup.AddCssClass("clock-view")
+    setup.SetValign(.Center)
+    const saved = clockSettings().GetInt("timer-seconds") / 60
+    const picker = sinty.NewTimePicker(padded(saved / 60) + ":" + padded(saved % 60))
+    picker.Root.SetHalign(.Center)
+    const caption = sit.NewLabel(tr("Hours and minutes"))
+    caption.AddCssClass("dim-label")
+    setup.Append(picker.Root)
+    setup.Append(caption)
+
+    const presets = sit.NewFlowBox()
+    presets.SetHalign(.Center)
+    presets.SetSelectionMode(.None)
+    presets.SetMaxChildrenPerLine(4)
+    presets.SetColumnSpacing(8)
+    presets.SetRowSpacing(8)
+    for preset in [1, 3, 5, 10, 15, 30, 45, 60] {
+        const total = preset * 60
+        const button = sit.NewButtonWithLabel(i18n.Fill1(tr("%d min"), number(preset)))
+        button.AddCssClass("pill")
+        discard button.OnClicked(fn() void capture(total) { startTimer(total) })
+        presets.Append(button)
+    }
+    setup.Append(presets)
+
+    const start = sit.NewButtonWithLabel(tr("Start"))
+    start.AddCssClass("pill")
+    start.AddCssClass("suggested-action")
+    start.SetHalign(.Center)
+    setup.Append(start)
+    const pomodoro = sit.NewButtonWithLabel(tr("Start Pomodoro"))
+    pomodoro.AddCssClass("pill")
+    pomodoro.SetHalign(.Center)
+    pomodoro.SetTooltipText(tr("Focus sessions with short breaks in between"))
+    discard pomodoro.OnClicked(fn() void { startPomodoro() })
+    setup.Append(pomodoro)
+
+    const body = sit.NewBox(.Vertical, 32)
+    body.AddCssClass("clock-view")
+    body.SetValign(.Center)
+    const progress = sinty.NewCircularProgress(260)
+    progress.SetColor(sinty.CurrentAccentHex())
+    const remaining = sit.NewLabel("")
+    remaining.AddCssClass("clock-hero")
+    const dial = sit.NewOverlay()
+    dial.SetHalign(.Center)
+    dial.SetChild(progress.Widget)
+    dial.AddOverlay(remaining)
+    body.Append(dial)
+    const phase = sit.NewLabel("")
+    phase.AddCssClass("title-4")
+    phase.AddCssClass("clock-hero-caption")
+    body.Append(phase)
+
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    const pause = sit.NewButton()
+    pause.AddCssClass("pill")
+    discard pause.OnClicked(fn() void { toggleTimer() })
+    const cancel = sit.NewButtonWithLabel(tr("Cancel"))
+    cancel.AddCssClass("pill")
+    cancel.AddCssClass("destructive-action")
+    discard cancel.OnClicked(fn() void { cancelTimer() })
+    buttons.Append(pause)
+    buttons.Append(cancel)
+    body.Append(buttons)
+
+    discard pages.AddNamed(setup, "setup")
+    discard pages.AddNamed(body, "running")
+    root.Append(pages)
+
+    const panel = timerView {
+        root = root pages = pages picker = picker start = start progress = progress
+        remaining = remaining pause = pause phase = phase
+    }
+    picker.OnChanged(fn() void capture(panel) { panel.updateStart() })
+    discard start.OnClicked(fn() void capture(panel) { startTimer(panel.pickedSeconds()) })
+    const tick = timerTicked().Connect(fn() void capture(panel) { panel.updateRunning() })
+    const running = timerRunningChanged().Connect(fn() void capture(panel) { panel.updatePage() })
+    const paused = timerPausedChanged().Connect(fn() void capture(panel) { panel.updateRunning() })
+    discard root.OnDestroy(fn() void capture(tick, running, paused) {
+        timerTicked().Disconnect(tick)
+        timerRunningChanged().Disconnect(running)
+        timerPausedChanged().Disconnect(paused)
+    })
+    panel.updateStart()
+    panel.updatePage()
+    panel
+}

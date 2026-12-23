@@ -1,0 +1,339 @@
+package main
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+
+struct countdownState {
+    endTime i64
+    pausedRemaining i64
+    source u32
+    duration i64
+    kind timerKind
+    running bool
+    paused bool
+}
+
+struct stopwatchState {
+    startedAt i64
+    startedReal i64
+    accumulated i64
+    lastLap i64
+    source u32
+    running bool
+    laps col.Vec<i64>
+}
+
+/// What the timer and the stopwatch tell the views.
+struct timerEvents {
+    ticked cells.Signal0
+    finished cells.Signal0
+    runningChanged cells.Signal0
+    pausedChanged cells.Signal0
+    watchTicked cells.Signal0
+    lapsChanged cells.Signal0
+    watchRunningChanged cells.Signal0
+}
+
+@threadlocal
+var countdown countdownState = countdownState {
+    endTime = 0 pausedRemaining = 0 source = 0 duration = 0 kind = .Timer running = false paused = false
+}
+
+@threadlocal
+var stopwatch stopwatchState = stopwatchState {
+    startedAt = 0 startedReal = 0 accumulated = 0 lastLap = 0 source = 0 running = false laps = col.NewVec<i64>()
+}
+
+@threadlocal
+var timerSignals timerEvents = timerEvents {
+    ticked = cells.NewSignal0() finished = cells.NewSignal0() runningChanged = cells.NewSignal0()
+    pausedChanged = cells.NewSignal0() watchTicked = cells.NewSignal0() lapsChanged = cells.NewSignal0()
+    watchRunningChanged = cells.NewSignal0()
+}
+
+fn timerTicked() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.ticked.Clone() }) }
+
+fn timerFinished() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.finished.Clone() }) }
+
+fn timerRunningChanged() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.runningChanged.Clone() }) }
+
+fn timerPausedChanged() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.pausedChanged.Clone() }) }
+
+fn stopwatchTicked() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.watchTicked.Clone() }) }
+
+fn lapsChanged() cells.Signal0 { timerSignals.With(fn(held timerEvents) cells.Signal0 { held.lapsChanged.Clone() }) }
+
+fn stopwatchRunningChanged() cells.Signal0 {
+    timerSignals.With(fn(held timerEvents) cells.Signal0 { held.watchRunningChanged.Clone() })
+}
+
+fn timerRunning() bool { countdown.With(fn(held countdownState) bool { held.running }) }
+
+fn timerPaused() bool { countdown.With(fn(held countdownState) bool { held.paused }) }
+
+fn timerDuration() i64 { countdown.With(fn(held countdownState) i64 { held.duration }) }
+
+fn currentTimerKind() timerKind { countdown.With(fn(held countdownState) timerKind { held.kind }) }
+
+/// Microseconds left on the timer.
+fn timerRemaining() i64 {
+    countdown.With(fn(held countdownState) i64 {
+        if held.paused return held.pausedRemaining
+        if !held.running return 0
+        positive(held.endTime - gio.GetRealTime())
+    })
+}
+
+fn setTimerRunning(running bool) void {
+    const changed = countdown.Edit(fn(&held countdownState) bool capture(running) {
+        const different = held.running != running
+        held.running = running
+        different
+    })
+    if changed { timerRunningChanged().Emit() }
+}
+
+fn setTimerPaused(paused bool) void {
+    const changed = countdown.Edit(fn(&held countdownState) bool capture(paused) {
+        const different = held.paused != paused
+        held.paused = paused
+        different
+    })
+    if changed { timerPausedChanged().Emit() }
+}
+
+fn startCountdown(seconds i64, kind timerKind) void {
+    countdown.Edit(fn(&held countdownState) void capture(seconds, kind) {
+        held.kind = kind
+        held.duration = seconds * second()
+        held.endTime = gio.GetRealTime() + held.duration
+    })
+    setTimerRunning(true)
+    setTimerPaused(false)
+    armTimer()
+}
+
+fn saveTimerState() sinty.Variant {
+    var builder = sinty.NewVariantBuilder("(sbbxxx)")
+    countdown.With(fn(held countdownState) void capture(&builder) {
+        builder.Add(sinty.VariantText(held.kind.id()))
+        builder.Add(sinty.VariantBool(held.running))
+        builder.Add(sinty.VariantBool(held.paused))
+        builder.Add(sinty.VariantInt64(held.endTime))
+        builder.Add(sinty.VariantInt64(held.pausedRemaining))
+        builder.Add(sinty.VariantInt64(held.duration))
+    })
+    builder.End()
+}
+
+fn restoreTimerState(state sinty.Variant) void {
+    disarmTimer()
+    const kind = timerKindOf(state.At(0).Text())
+    const running = state.At(1).Bool()
+    const paused = state.At(2).Bool()
+    const end = state.At(3).Int64()
+    const rest = state.At(4).Int64()
+    const length = state.At(5).Int64()
+    countdown.Edit(fn(&held countdownState) void capture(kind, end, rest, length) {
+        held.kind = kind
+        held.duration = length
+        held.endTime = end
+        held.pausedRemaining = rest
+    })
+    setTimerPaused(paused)
+    setTimerRunning(running)
+    if running && !paused { armTimer() }
+    timerTicked().Emit()
+}
+
+fn pauseTimer() void {
+    if !timerRunning() || timerPaused() return
+    const left = timerRemaining()
+    countdown.Edit(fn(&held countdownState) void capture(left) { held.pausedRemaining = left })
+    setTimerPaused(true)
+    disarmTimer()
+    timerTicked().Emit()
+}
+
+fn resumeTimer() void {
+    if !timerPaused() return
+    countdown.Edit(fn(&held countdownState) void { held.endTime = gio.GetRealTime() + held.pausedRemaining })
+    setTimerPaused(false)
+    armTimer()
+}
+
+fn stopTimer() void {
+    setTimerRunning(false)
+    setTimerPaused(false)
+    disarmTimer()
+    timerTicked().Emit()
+}
+
+fn armTimer() void {
+    disarmTimer()
+    const source = sit.AddTimeout(sit.PriorityDefault(), 200, fn() bool {
+        if timerRemaining() > 0 {
+            timerTicked().Emit()
+            return true
+        }
+        countdown.Edit(fn(&held countdownState) void { held.source = 0 })
+        setTimerRunning(false)
+        timerTicked().Emit()
+        timerFinished().Emit()
+        false
+    })
+    countdown.Edit(fn(&held countdownState) void capture(source) { held.source = source })
+}
+
+fn disarmTimer() void {
+    const source = countdown.Edit(fn(&held countdownState) u32 {
+        const armed u32 = held.source
+        held.source = 0
+        armed
+    })
+    if source != 0 { discard sit.RemoveSource(source) }
+}
+
+fn stopwatchRunning() bool { stopwatch.With(fn(held stopwatchState) bool { held.running }) }
+
+fn stopwatchLaps() col.Vec<i64> {
+    stopwatch.With(fn(held stopwatchState) col.Vec<i64> {
+        var laps = col.NewVec<i64>()
+        held.laps.Each(fn(index i32, lap i64) void capture(&laps) {
+            discard index
+            laps.Push(lap)
+        })
+        laps
+    })
+}
+
+/// Microseconds measured so far.
+fn stopwatchElapsed() i64 {
+    stopwatch.With(fn(held stopwatchState) i64 {
+        if !held.running return held.accumulated
+        held.accumulated + gio.GetMonotonicTime() - held.startedAt
+    })
+}
+
+fn setStopwatchRunning(running bool) void {
+    const changed = stopwatch.Edit(fn(&held stopwatchState) bool capture(running) {
+        const different = held.running != running
+        held.running = running
+        different
+    })
+    if changed { stopwatchRunningChanged().Emit() }
+}
+
+fn startStopwatch() void {
+    if stopwatchRunning() return
+    stopwatch.Edit(fn(&held stopwatchState) void {
+        held.startedAt = gio.GetMonotonicTime()
+        held.startedReal = gio.GetRealTime()
+    })
+    setStopwatchRunning(true)
+    armStopwatch()
+}
+
+fn armStopwatch() void {
+    const source = sit.AddTimeout(sit.PriorityDefault(), 40, fn() bool {
+        stopwatchTicked().Emit()
+        true
+    })
+    stopwatch.Edit(fn(&held stopwatchState) void capture(source) { held.source = source })
+}
+
+fn disarmStopwatch() void {
+    const source = stopwatch.Edit(fn(&held stopwatchState) u32 {
+        const armed u32 = held.source
+        held.source = 0
+        armed
+    })
+    if source != 0 { discard sit.RemoveSource(source) }
+}
+
+fn saveStopwatchState() sinty.Variant {
+    var marks = sinty.NewVariantBuilder("ax")
+    stopwatchLaps().Each(fn(index i32, lap i64) void capture(&marks) {
+        discard index
+        marks.Add(sinty.VariantInt64(lap))
+    })
+    var builder = sinty.NewVariantBuilder("(bxxxax)")
+    stopwatch.With(fn(held stopwatchState) void capture(&builder) {
+        builder.Add(sinty.VariantBool(held.running))
+        builder.Add(sinty.VariantInt64(if held.running { held.startedReal } else { 0 }))
+        builder.Add(sinty.VariantInt64(held.accumulated))
+        builder.Add(sinty.VariantInt64(held.lastLap))
+    })
+    builder.Add(marks.End())
+    builder.End()
+}
+
+fn restoreStopwatchState(state sinty.Variant) void {
+    disarmStopwatch()
+    const running = state.At(0).Bool()
+    const real = state.At(1).Int64()
+    const total = state.At(2).Int64()
+    const previous = state.At(3).Int64()
+    const marks = state.At(4)
+    stopwatch.Edit(fn(&held stopwatchState) void capture(running, real, total, previous, marks) {
+        held.accumulated = total
+        held.lastLap = previous
+        held.laps.Clear()
+        var index = 0
+        while index < marks.Len() {
+            held.laps.Push(marks.At(index).Int64())
+            index += 1
+        }
+        if running {
+            held.startedReal = real
+            held.startedAt = gio.GetMonotonicTime() - (gio.GetRealTime() - real)
+        }
+    })
+    if running { armStopwatch() }
+    setStopwatchRunning(running)
+    lapsChanged().Emit()
+    stopwatchTicked().Emit()
+}
+
+fn stopStopwatch() void {
+    if !stopwatchRunning() return
+    const total = stopwatchElapsed()
+    stopwatch.Edit(fn(&held stopwatchState) void capture(total) { held.accumulated = total })
+    setStopwatchRunning(false)
+    disarmStopwatch()
+    stopwatchTicked().Emit()
+}
+
+fn lapStopwatch() void {
+    const now = stopwatchElapsed()
+    stopwatch.Edit(fn(&held stopwatchState) void capture(now) {
+        held.laps.Insert(0, now - held.lastLap)
+        held.lastLap = now
+    })
+    lapsChanged().Emit()
+}
+
+fn resetStopwatch() void {
+    stopStopwatch()
+    stopwatch.Edit(fn(&held stopwatchState) void {
+        held.accumulated = 0
+        held.lastLap = 0
+        held.laps.Clear()
+    })
+    lapsChanged().Emit()
+    stopwatchTicked().Emit()
+}
+
+/// Writes a measured time, with hundredths when asked.
+fn stopwatchText(usec i64, centiseconds bool) String {
+    const total = usec / 10000
+    const hours = total / 360000
+    var shown = twoDigits(total / 6000 % 60) + ":" + twoDigits(total / 100 % 60)
+    if hours > 0 { shown = format.I64(hours) + ":" + shown }
+    if centiseconds return shown + "." + twoDigits(total % 100)
+    shown
+}

@@ -1,0 +1,97 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+
+struct stopwatchView {
+    root sit.Box
+    time sit.Label
+    start sit.Button
+    lap sit.Button
+    laps sinty.PreferencesGroup
+
+    fn updateTime(self) void { self.time.SetLabel(stopwatchText(stopwatchElapsed(), true)) }
+
+    fn updateButtons(self) void {
+        const running = stopwatchRunning()
+        self.start.SetLabel(if running { tr("Stop") } else { tr("Start") })
+        self.start.RemoveCssClass(if running { "suggested-action" } else { "destructive-action" })
+        self.start.AddCssClass(if running { "destructive-action" } else { "suggested-action" })
+        self.lap.SetLabel(if running { tr("Lap") } else { tr("Reset") })
+        self.lap.SetSensitive(running || stopwatchElapsed() > 0)
+    }
+
+    fn rebuildLaps(self) void {
+        self.laps.Clear()
+        const marks = stopwatchLaps()
+        const total = marks.Len()
+        const group = self.laps
+        marks.Each(fn(index i32, lap i64) void capture(group, total) {
+            const row = sinty.NewActionRow(i18n.Fill1(tr("Lap %d"), number(total - index)), "")
+            const value = sit.NewLabel(stopwatchText(lap, true))
+            value.AddCssClass("clock-lap-time")
+            row.AddSuffix(value)
+            group.AddRow(row.AsWidget())
+        })
+        self.laps.Root.SetVisible(total > 0)
+    }
+}
+
+fn newStopwatchView() stopwatchView {
+    const root = sit.NewBox(.Vertical, 0)
+    const body = sit.NewBox(.Vertical, 24)
+    body.AddCssClass("clock-view")
+    const time = sit.NewLabel("")
+    time.AddCssClass("clock-hero")
+    time.SetMarginTop(24)
+    body.Append(time)
+
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    const start = sit.NewButton()
+    start.AddCssClass("pill")
+    const lap = sit.NewButton()
+    lap.AddCssClass("pill")
+    buttons.Append(start)
+    buttons.Append(lap)
+    body.Append(buttons)
+
+    const laps = sinty.NewPreferencesGroup(tr("Laps"))
+    body.Append(laps.Root)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(body)
+    root.Append(scroll)
+
+    const panel = stopwatchView { root = root time = time start = start lap = lap laps = laps }
+    discard start.OnClicked(fn() void capture(panel) {
+        toggleStopwatch()
+        panel.updateButtons()
+    })
+    discard lap.OnClicked(fn() void capture(panel) {
+        if stopwatchRunning() {
+            lapStopwatch()
+        } else {
+            resetStopwatch()
+        }
+        panel.updateButtons()
+    })
+    const tick = stopwatchTicked().Connect(fn() void capture(panel) { panel.updateTime() })
+    const marks = lapsChanged().Connect(fn() void capture(panel) {
+        panel.rebuildLaps()
+        panel.updateButtons()
+    })
+    const running = stopwatchRunningChanged().Connect(fn() void capture(panel) { panel.updateButtons() })
+    discard root.OnDestroy(fn() void capture(tick, marks, running) {
+        stopwatchTicked().Disconnect(tick)
+        lapsChanged().Disconnect(marks)
+        stopwatchRunningChanged().Disconnect(running)
+    })
+    panel.updateTime()
+    panel.updateButtons()
+    panel.rebuildLaps()
+    panel
+}

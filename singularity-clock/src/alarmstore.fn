@@ -1,0 +1,386 @@
+package main
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct alarmStore {
+    settings Option<gio.Settings>
+    alarms col.Vec<alarm>
+    snoozed col.Map<i64>
+    skipped col.Map<i64>
+    lastCheck col.Vec<gio.DateTime>
+    tick u32
+    saving bool
+    changed cells.Signal0
+    ringing cells.Signal<alarm>
+}
+
+/// An alarm and the moment it rings.
+struct dueAlarm {
+    alarm alarm
+    when gio.DateTime
+}
+
+@threadlocal
+var store alarmStore = alarmStore {
+    settings = .None alarms = col.NewVec<alarm>() snoozed = col.NewMap<i64>() skipped = col.NewMap<i64>()
+    lastCheck = col.NewVec<gio.DateTime>() tick = 0 saving = false changed = cells.NewSignal0() ringing = cells.NewSignal<alarm>()
+}
+
+/// Happens after every change of the alarms.
+fn alarmsChanged() cells.Signal0 { store.With(fn(held alarmStore) cells.Signal0 { held.changed.Clone() }) }
+
+/// Happens when an alarm is due.
+fn alarmRinging() cells.Signal<alarm> { store.With(fn(held alarmStore) cells.Signal<alarm> { held.ringing.Clone() }) }
+
+/// Reads the alarms from the settings and starts waiting for them.
+fn openAlarms(settings gio.Settings) void {
+    const kept = settings.Share()
+    store.Edit(fn(&held alarmStore) void capture(kept) {
+        held.settings = .Some(kept.Share())
+        held.lastCheck.Clear()
+        held.lastCheck.Push(nowLocal())
+    })
+    loadAlarms()
+    loadSkipped()
+    discard settings.OnChanged("skipped-alarms", fn(key String) void {
+        discard key
+        if storeSaving() return
+        loadSkipped()
+        alarmsChanged().Emit()
+    })
+    discard settings.OnChanged("alarms", fn(key String) void {
+        discard key
+        if storeSaving() return
+        loadAlarms()
+        alarmsChanged().Emit()
+        scheduleAlarms()
+    })
+    scheduleAlarms()
+}
+
+fn storeSaving() bool { store.With(fn(held alarmStore) bool { held.saving }) }
+
+fn storeSettings() gio.Settings {
+    const settings = store.With(fn(held alarmStore) Option<gio.Settings> {
+        match held.settings {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    }) else { panic("the alarms are not open") }
+    settings
+}
+
+fn listAlarms() col.Vec<alarm> { store.With(fn(held alarmStore) col.Vec<alarm> { col.CloneVec(held.alarms) }) }
+
+fn anyAlarmEnabled() bool {
+    store.With(fn(held alarmStore) bool {
+        var found = held.snoozed.Len() > 0
+        held.alarms.Each(fn(index i32, item alarm) void capture(&found) {
+            discard index
+            if item.enabled { found = true }
+        })
+        found
+    })
+}
+
+fn findAlarm(id String) Option<alarm> {
+    store.With(fn(held alarmStore) Option<alarm> capture(id) {
+        var found Option<alarm> = .None
+        held.alarms.Each(fn(index i32, item alarm) void capture(id, &found) {
+            discard index
+            if text.Equal(item.id, id) { found = .Some(item.Clone()) }
+        })
+        found
+    })
+}
+
+fn alarmIndex(alarms col.Vec<alarm>, id String) i32 {
+    var at = -1
+    alarms.Each(fn(index i32, item alarm) void capture(id, &at) { if text.Equal(item.id, id) { at = index } })
+    at
+}
+
+fn addAlarm(hour i32, minute i32, days u32, label String) String {
+    const id = gio.UuidStringRandom()
+    store.Edit(fn(&held alarmStore) void capture(id, hour, minute, days, label) {
+        held.alarms.Push(alarm {
+            id = text.Copy(id) hour = hour minute = minute days = days label = text.Copy(label) enabled = true
+        })
+    })
+    commitAlarms()
+    id
+}
+
+/// Saves a changed alarm and forgets its snooze.
+fn updateAlarm(item alarm) void {
+    store.Edit(fn(&held alarmStore) void capture(item) {
+        discard held.snoozed.Remove(item.id)
+        const at = alarmIndex(held.alarms, item.id)
+        if at >= 0 { held.alarms.Put(at, item.Clone()) }
+    })
+    commitAlarms()
+}
+
+fn removeAlarm(id String) void {
+    const removed = store.Edit(fn(&held alarmStore) bool capture(id) {
+        const at = alarmIndex(held.alarms, id)
+        if at < 0 return false
+        discard held.alarms.RemoveAt(at)
+        discard held.snoozed.Remove(id)
+        true
+    })
+    if removed { commitAlarms() }
+}
+
+/// Tells whether a ring of an alarm is skipped.
+fn alarmSkipped(item alarm, occurrence gio.DateTime) bool {
+    const at = occurrence.ToUnix()
+    store.With(fn(held alarmStore) bool capture(item, at) {
+        var skipped = false
+        discard held.skipped.Visit(item.id, fn(value i64) void capture(at, &skipped) { skipped = value == at })
+        skipped
+    })
+}
+
+/// Skips the next ring of an alarm, or rings it again.
+fn setAlarmSkipped(item alarm, skip bool) void {
+    const at = item.nextRing(nowLocal()).ToUnix()
+    store.Edit(fn(&held alarmStore) void capture(item, skip, at) {
+        if skip {
+            held.skipped.Set(item.id, at)
+        } else {
+            discard held.skipped.Remove(item.id)
+        }
+    })
+    saveSkipped()
+    alarmsChanged().Emit()
+}
+
+/// Finds the alarm that rings first; skipped rings count only when asked.
+fn nextAlarm(includeSkipped bool) Option<dueAlarm> {
+    const now = nowLocal()
+    var best = -1
+    var when = nowLocal()
+    const alarms = listAlarms()
+    var index = 0
+    while index < alarms.Len() {
+        const item = col.At(alarms, index)
+        index += 1
+        if !item.enabled continue
+        var ring = item.nextRing(now)
+        if !includeSkipped && alarmSkipped(item, ring) { ring = item.nextRing(ring) }
+        const earlier = if best < 0 { true } else { ring.Compare(when) < 0 }
+        if !earlier continue
+        best = index - 1
+        when = ring
+    }
+    if best < 0 return .None
+    .Some(dueAlarm { alarm = col.At(alarms, best) when = when })
+}
+
+fn copyTimes(source col.Map<i64>) col.Map<i64> {
+    var copied = col.NewMap<i64>()
+    source.Each(fn(id String, at i64) void capture(&copied) { copied.Set(id, at) })
+    copied
+}
+
+fn loadSkipped() void {
+    var skipped = col.NewMap<i64>()
+    match sinty.SettingsValue(storeSettings(), "skipped-alarms") {
+        Some(table): {
+            var index = 0
+            while index < table.Len() {
+                const entry = table.At(index)
+                skipped.Set(entry.At(0).Text(), entry.At(1).Int64())
+                index += 1
+            }
+        }
+        None: {}
+    }
+    store.Edit(fn(&held alarmStore) void capture(skipped) { held.skipped = copyTimes(skipped) })
+}
+
+fn saveSkipped() void {
+    var builder = sinty.NewVariantBuilder("a{sx}")
+    const now = nowLocal().ToUnix()
+    const skipped = store.With(fn(held alarmStore) col.Map<i64> { copyTimes(held.skipped) })
+    skipped.Each(fn(id String, at i64) void capture(&builder, now) {
+        if at <= now || findAlarm(id).IsNone() return
+        var entry = sinty.NewVariantBuilder("{sx}")
+        entry.Add(sinty.VariantText(id))
+        entry.Add(sinty.VariantInt64(at))
+        builder.Add(entry.End())
+    })
+    saveValue("skipped-alarms", builder.End())
+}
+
+fn saveValue(key String, value sinty.Variant) void {
+    store.Edit(fn(&held alarmStore) void { held.saving = true })
+    discard sinty.SafeSetValue(storeSettings(), key, value)
+    store.Edit(fn(&held alarmStore) void { held.saving = false })
+}
+
+/// Rings an alarm again after some minutes.
+fn snoozeAlarm(id String, minutes i32) void {
+    const again = nowLocal().AddMinutes(minutes) else { return }
+    const at = again.ToUnixUsec()
+    store.Edit(fn(&held alarmStore) void capture(id, at) { held.snoozed.Set(id, at) })
+    alarmsChanged().Emit()
+    scheduleAlarms()
+}
+
+fn sortAlarms(&alarms col.Vec<alarm>) void {
+    alarms.Sort(fn(left alarm, right alarm) i32 { left.hour * 60 + left.minute - right.hour * 60 - right.minute })
+}
+
+fn loadAlarms() void {
+    var alarms = col.NewVec<alarm>()
+    match sinty.SettingsValue(storeSettings(), "alarms") {
+        Some(list): {
+            var index = 0
+            while index < list.Len() {
+                const entry = list.At(index)
+                alarms.Push(alarm {
+                    id = entry.At(0).Text() hour = entry.At(1).Int32() minute = entry.At(2).Int32()
+                    days = entry.At(3).Uint32() label = entry.At(4).Text() enabled = entry.At(5).Bool()
+                })
+                index += 1
+            }
+        }
+        None: {}
+    }
+    sortAlarms(&alarms)
+    store.Edit(fn(&held alarmStore) void capture(alarms) { held.alarms = col.CloneVec(alarms) })
+}
+
+fn commitAlarms() void {
+    store.Edit(fn(&held alarmStore) void { sortAlarms(&held.alarms) })
+    var builder = sinty.NewVariantBuilder("a(siiusb)")
+    listAlarms().Each(fn(index i32, item alarm) void capture(&builder) {
+        discard index
+        var entry = sinty.NewVariantBuilder("(siiusb)")
+        entry.Add(sinty.VariantText(item.id))
+        entry.Add(sinty.VariantInt32(item.hour))
+        entry.Add(sinty.VariantInt32(item.minute))
+        entry.Add(sinty.VariantUint32(item.days))
+        entry.Add(sinty.VariantText(item.label))
+        entry.Add(sinty.VariantBool(item.enabled))
+        builder.Add(entry.End())
+    })
+    saveValue("alarms", builder.End())
+    alarmsChanged().Emit()
+    scheduleAlarms()
+}
+
+fn second() i64 { 1000000 }
+
+fn scheduleAlarms() void {
+    const armed = store.Edit(fn(&held alarmStore) u32 {
+        const id u32 = held.tick
+        held.tick = 0
+        id
+    })
+    if armed != 0 { discard sit.RemoveSource(armed) }
+    if !anyAlarmEnabled() return
+    const now = nowLocal()
+    var wait i64 = 3600 * second()
+    listAlarms().Each(fn(index i32, item alarm) void capture(&wait, now) {
+        discard index
+        if !item.enabled return
+        const left = item.nextRing(now).Difference(now)
+        if left < wait { wait = left }
+    })
+    const present = now.ToUnixUsec()
+    store.With(fn(held alarmStore) void capture(&wait, present) {
+        held.snoozed.Each(fn(id String, due i64) void capture(&wait, present) {
+            discard id
+            if due - present < wait { wait = due - present }
+        })
+    })
+    const seconds = u32.From(limited(wait / second(), 1, 30)) else { 30 }
+    const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool {
+        store.Edit(fn(&held alarmStore) void { held.tick = 0 })
+        checkAlarms()
+        false
+    })
+    store.Edit(fn(&held alarmStore) void capture(tick) { held.tick = tick })
+}
+
+fn limited(value i64, low i64, high i64) i64 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+/// Rings what became due since the last check.
+fn checkAlarms() void {
+    const now = nowLocal()
+    const last = store.With(fn(held alarmStore) Option<gio.DateTime> {
+        if held.lastCheck.Len() == 0 return .None
+        .Some(col.At(held.lastCheck, 0))
+    }) else { return }
+    var disabledOnce = false
+    var skipUsed = false
+    const alarms = listAlarms()
+    var index = 0
+    while index < alarms.Len() {
+        var item = col.At(alarms, index)
+        index += 1
+        const due = item.nextRing(last)
+        if !item.enabled || due.Compare(now) > 0 continue
+        if item.days == 0 {
+            item.enabled = false
+            disabledOnce = true
+            disableAlarm(item.id)
+        }
+        if alarmSkipped(item, due) {
+            const id = text.Copy(item.id)
+            store.Edit(fn(&held alarmStore) void capture(id) { discard held.skipped.Remove(id) })
+            skipUsed = true
+            continue
+        }
+        alarmRinging().Emit(item)
+    }
+    if skipUsed {
+        saveSkipped()
+        alarmsChanged().Emit()
+    }
+    const present = now.ToUnixUsec()
+    const snoozed = store.With(fn(held alarmStore) texts.List capture(present) {
+        var due = texts.NewList()
+        held.snoozed.Each(fn(id String, at i64) void capture(&due, present) { if at <= present { due.Append(text.Copy(id)) } })
+        due
+    })
+    var at = 0
+    while at < snoozed.Len() {
+        const id = snoozed.At(at)
+        at += 1
+        store.Edit(fn(&held alarmStore) void capture(id) { discard held.snoozed.Remove(id) })
+        match findAlarm(id) {
+            Some(item): alarmRinging().Emit(item)
+            None: {}
+        }
+    }
+    store.Edit(fn(&held alarmStore) void capture(now) {
+        held.lastCheck.Clear()
+        held.lastCheck.Push(now.Clone())
+    })
+    if disabledOnce {
+        commitAlarms()
+        return
+    }
+    scheduleAlarms()
+}
+
+fn disableAlarm(id String) void {
+    store.Edit(fn(&held alarmStore) void capture(id) {
+        const at = alarmIndex(held.alarms, id)
+        if at >= 0 { held.alarms.Edit(at, fn(&item alarm) void { item.enabled = false }) }
+    })
+}

@@ -1,0 +1,87 @@
+package main
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// The bit of Monday in a weekday mask; the other days follow.
+fn monday() u32 { 1 }
+
+fn weekdays() u32 { 31 }
+
+fn everyDay() u32 { 127 }
+
+/// An alarm; a zero day mask rings once.
+struct alarm implements col.Cloner<alarm> {
+    id String
+    hour i32
+    minute i32
+    days u32
+    label String
+    enabled bool
+
+    fn Clone(self) alarm {
+        alarm {
+            id = text.Copy(self.id) hour = self.hour minute = self.minute days = self.days
+            label = text.Copy(self.label) enabled = self.enabled
+        }
+    }
+
+    fn timeText(self) String { padded(self.hour) + ":" + padded(self.minute) }
+
+    fn daysText(self) String { daysText(self.days) }
+
+    fn nextRing(self, after gio.DateTime) gio.DateTime { nextOccurrence(self.hour, self.minute, self.days, after) }
+}
+
+fn tr(message String) String { i18n.TrIn("singularity-clock", message) }
+
+fn padded(value i32) String { twoDigits(i64.From(value)) }
+
+fn number(value i32) String { format.I64(i64.From(value)) }
+
+fn hasDay(days u32, index u32) bool { (days & (monday() << index)) != 0 }
+
+fn daysText(days u32) String {
+    if days == 0 return tr("Once")
+    if days == everyDay() return tr("Every day")
+    if days == weekdays() return tr("Weekdays")
+    if days == everyDay() - weekdays() return tr("Weekends")
+    const names = [tr("Mon"), tr("Tue"), tr("Wed"), tr("Thu"), tr("Fri"), tr("Sat"), tr("Sun")]
+    var picked = texts.NewList()
+    var index u32 = 0
+    for name in names {
+        if hasDay(days, index) { picked.Append(text.Copy(name)) }
+        index += 1
+    }
+    texts.Join(picked, ", ")
+}
+
+/// Returns the current local time.
+fn nowLocal() gio.DateTime {
+    const now = gio.NewDateTimeNowLocal() else { panic("the clock cannot be read") }
+    now
+}
+
+/// Returns the first time after a moment that matches an hour, a minute and a weekday mask.
+fn nextOccurrence(hour i32, minute i32, days u32, after gio.DateTime) gio.DateTime {
+    const day = gio.NewDateTimeLocal(after.GetYear(), after.GetMonth(), after.GetDayOfMonth(), 0, 0, 0.0) else {
+        return after.Clone()
+    }
+    var offset = 0
+    while offset < 8 {
+        const date = day.AddDays(offset) else { return after.Clone() }
+        offset += 1
+        const candidate = gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), hour, minute, 0.0) else {
+            continue
+        }
+        if candidate.Compare(after) <= 0 continue
+        const weekday = u32.From(candidate.GetDayOfWeek() - 1) else { 0 }
+        if days == 0 || hasDay(days, weekday) return candidate
+    }
+    const last = day.AddDays(8) else { return after.Clone() }
+    last
+}

@@ -1,0 +1,137 @@
+package main
+
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+
+struct timerEntry {
+    kind String
+    state String
+    endTime i64
+    remaining i64
+    duration i64
+}
+
+fn mainTimer() String { "main" }
+
+fn timersInterface() String { "dev.sinty.Clock.Timers" }
+
+fn timersXml() String {
+    "<node><interface name=\"dev.sinty.Clock.Timers\">" +
+    "<method name=\"ListTimers\"><arg type=\"a(sssxxx)\" name=\"result\" direction=\"out\"/></method>" +
+    "<method name=\"Start\"><arg type=\"i\" name=\"seconds\" direction=\"in\"/><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+    "<method name=\"StartPomodoro\"><arg type=\"s\" name=\"result\" direction=\"out\"/></method>" +
+    "<method name=\"Pause\"><arg type=\"s\" name=\"id\" direction=\"in\"/></method>" +
+    "<method name=\"Resume\"><arg type=\"s\" name=\"id\" direction=\"in\"/></method>" +
+    "<method name=\"Cancel\"><arg type=\"s\" name=\"id\" direction=\"in\"/></method>" +
+    "<signal name=\"Changed\"><arg type=\"s\" name=\"id\"/><arg type=\"s\" name=\"kind\"/><arg type=\"s\" name=\"state\"/>" +
+    "<arg type=\"x\" name=\"end_time\"/><arg type=\"x\" name=\"remaining\"/><arg type=\"x\" name=\"duration\"/></signal>" +
+    "<signal name=\"Finished\"><arg type=\"s\" name=\"id\"/><arg type=\"s\" name=\"kind\"/></signal>" +
+    "<property type=\"u\" name=\"Version\" access=\"read\"/>" +
+    "</interface></node>"
+}
+
+fn timerStateName() String {
+    if timerPaused() return "paused"
+    if timerRunning() return "running"
+    "idle"
+}
+
+fn currentTimer() timerEntry {
+    const left = timerRemaining()
+    var end i64 = 0
+    if timerRunning() && !timerPaused() { end = gio.GetRealTime() + left }
+    timerEntry { kind = currentTimerKind().id() state = timerStateName() endTime = end remaining = left duration = timerDuration() }
+}
+
+fn timerVariant(entry timerEntry) sinty.Variant {
+    var builder = sinty.NewVariantBuilder("(sssxxx)")
+    builder.Add(sinty.VariantText(mainTimer()))
+    builder.Add(sinty.VariantText(entry.kind))
+    builder.Add(sinty.VariantText(entry.state))
+    builder.Add(sinty.VariantInt64(entry.endTime))
+    builder.Add(sinty.VariantInt64(entry.remaining))
+    builder.Add(sinty.VariantInt64(entry.duration))
+    builder.End()
+}
+
+@threadlocal
+var timersExport Option<own sinty.Export> = .None
+
+/// Offers the timer on the session bus.
+fn exportTimers(bus sinty.Bus, path String) void {
+    const made = bus.Export(path, timersXml(), timersInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        answerTimers(call, parameters)
+    }) else problem {
+        sit.Warning("", "Clock: cannot export the timers: " + problem)
+        return
+    }
+    var pending Option<own sinty.Export> = .Some($made)
+    timersExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+}
+
+fn withdrawTimers() void { timersExport.Edit(fn(&held Option<own sinty.Export>) void { held = .None }) }
+
+fn emitTimer(event String, parameters sinty.Variant) void {
+    const application = clockHost().Application
+    const bus = application.Bus() else { return }
+    bus.Emit(application.ObjectPath(), timersInterface(), event, parameters)
+}
+
+fn emitTimerChanged() void { emitTimer("Changed", timerVariant(currentTimer())) }
+
+fn emitTimerFinished(kind timerKind) void {
+    emitTimer("Finished", sinty.VariantTuple2(sinty.VariantText(mainTimer()), sinty.VariantText(kind.id())))
+}
+
+fn invalidArguments() String { "org.freedesktop.DBus.Error.InvalidArgs" }
+
+fn answerTimers(call sinty.Invocation, parameters sinty.Variant) void {
+    const method = text.Copy(call.Method)
+    if method == "Get" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBoxed(sinty.VariantUint32(1))))
+        return
+    }
+    if method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        all.AddEntry("Version", sinty.VariantUint32(1))
+        call.Return(sinty.VariantTuple1(all.End()))
+        return
+    }
+    if method == "ListTimers" {
+        var list = sinty.NewVariantBuilder("a(sssxxx)")
+        const entry = currentTimer()
+        if entry.state != "idle" { list.Add(timerVariant(entry)) }
+        call.Return(sinty.VariantTuple1(list.End()))
+        return
+    }
+    if method == "Start" {
+        const seconds = parameters.At(0).Int32()
+        if seconds <= 0 || seconds > 86400 {
+            call.Fail(invalidArguments(), "seconds out of range")
+            return
+        }
+        startTimer(seconds)
+        call.Return(sinty.VariantTuple1(sinty.VariantText(mainTimer())))
+        return
+    }
+    if method == "StartPomodoro" {
+        startPomodoro()
+        call.Return(sinty.VariantTuple1(sinty.VariantText(mainTimer())))
+        return
+    }
+    if method != "Pause" && method != "Resume" && method != "Cancel" {
+        call.FailUnknownMethod()
+        return
+    }
+    const id = parameters.At(0).Text()
+    if id != mainTimer() {
+        call.Fail(invalidArguments(), "unknown timer " + id)
+        return
+    }
+    if method == "Pause" { pauseTimer() }
+    if method == "Resume" { resumeTimer() }
+    if method == "Cancel" { cancelTimer() }
+    call.ReturnEmpty()
+}

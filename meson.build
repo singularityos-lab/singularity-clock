@@ -1,4 +1,4 @@
-project('singularity-clock', ['vala', 'c'],
+project('singularity-clock', 'c',
   version: '0.1.0',
   meson_version: '>= 0.59.0'
 )
@@ -7,75 +7,104 @@ i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-clock"', language: 'c')
 subdir('po')
 
-gnome = import('gnome')
+foundation_binary = get_option('foundation_binary')
 
-gtk_dep            = dependency('sit-1')
-gee_dep            = dependency('gee-0.8')
+if get_option('legacy_vala')
+  add_languages('vala', native: false)
 
-libsingularity_dep = dependency('singularity-1.0',
-  fallback: ['libsingularity', 'libsingularity_dep']
-)
+  gnome = import('gnome')
 
-if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
-  libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
-  add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  gtk_dep            = dependency('sit-1')
+
+  gee_dep            = dependency('gee-0.8')
+
+  libsingularity_dep = dependency('singularity-1.0',
+    fallback: ['libsingularity', 'libsingularity_dep']
+  )
+
+  if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
+    libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
+    add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  endif
+
+  subdir('ui')
+
+  resources = gnome.compile_resources(
+    'singularity-clock-resources',
+    'resources/dev.sinty.clock.gresource.xml',
+    source_dir: [meson.current_source_dir(), meson.current_build_dir()],
+    dependencies: main_ui
+  )
+
+  executable('singularity-clock',
+    [
+      'legacy/src/main.vala',
+      'legacy/src/window.vala',
+      'legacy/src/alarm.vala',
+      'legacy/src/alarm_store.vala',
+      'legacy/src/ringer.vala',
+      'legacy/src/timers.vala',
+      'legacy/src/timer_text.vala',
+      'legacy/src/timer_service.vala',
+      'legacy/src/alarms_view.vala',
+      'legacy/src/world_view.vala',
+      'legacy/src/agent_intents.vala',
+      'legacy/src/stopwatch_view.vala',
+      'legacy/src/timer_view.vala',
+      'legacy/src/dock_status.vala',
+      resources,
+    ],
+    dependencies: [gtk_dep, gee_dep, libsingularity_dep],
+    install: true
+  )
+
+  alarm_test = executable('alarm-test',
+    ['legacy/tests/alarm_test.vala', 'legacy/src/alarm.vala'],
+    dependencies: [gtk_dep, gee_dep],
+  )
+
+  test('alarm', alarm_test)
+
+  timers_test = executable('timers-test',
+    ['legacy/tests/timers_test.vala', 'legacy/src/timer_text.vala'],
+    dependencies: [dependency('glib-2.0'), dependency('gobject-2.0')],
+  )
+
+  test('timers', timers_test)
+
+  shared_module('singularity-clock-widget',
+    files('legacy/widget/world_widget.vala', 'legacy/src/alarm.vala'),
+    dependencies: [gtk_dep, gee_dep, libsingularity_dep],
+    install: true,
+    install_dir: get_option('libdir') / 'singularity' / 'widgets'
+  )
+elif foundation_binary == ''
+  foundationc = find_program('foundationc')
+  custom_target('singularity-clock',
+    output: 'singularity-clock',
+    command: [foundationc, 'build', meson.current_source_dir() / 'singularity-clock',
+              '--backend', 'llvm', '-o', '@OUTPUT@'],
+    build_always_stale: true,
+    build_by_default: true,
+    install: true,
+    install_dir: get_option('bindir')
+  )
+else
+  install_data(foundation_binary,
+    rename: 'singularity-clock',
+    install_mode: 'rwxr-xr-x',
+    install_dir: get_option('bindir')
+  )
 endif
 
-subdir('ui')
-
-resources = gnome.compile_resources(
-  'singularity-clock-resources',
-  'resources/dev.sinty.clock.gresource.xml',
-  source_dir: [meson.current_source_dir(), meson.current_build_dir()],
-  dependencies: main_ui
-)
-
-executable('singularity-clock',
-  [
-    'src/main.vala',
-    'src/window.vala',
-    'src/alarm.vala',
-    'src/alarm_store.vala',
-    'src/ringer.vala',
-    'src/timers.vala',
-    'src/timer_text.vala',
-    'src/timer_service.vala',
-    'src/alarms_view.vala',
-    'src/world_view.vala',
-    'src/agent_intents.vala',
-    'src/stopwatch_view.vala',
-    'src/timer_view.vala',
-    'src/dock_status.vala',
-    resources,
-  ],
-  dependencies: [gtk_dep, gee_dep, libsingularity_dep],
-  install: true
-)
-
-alarm_test = executable('alarm-test',
-  ['tests/alarm_test.vala', 'src/alarm.vala'],
-  dependencies: [gtk_dep, gee_dep],
-)
-test('alarm', alarm_test)
-
-timers_test = executable('timers-test',
-  ['tests/timers_test.vala', 'src/timer_text.vala'],
-  dependencies: [dependency('glib-2.0'), dependency('gobject-2.0')],
-)
-test('timers', timers_test)
-
-shared_module('singularity-clock-widget',
-  files('widget/world_widget.vala', 'src/alarm.vala'),
-  dependencies: [gtk_dep, gee_dep, libsingularity_dep],
-  install: true,
-  install_dir: get_option('libdir') / 'singularity' / 'widgets'
-)
 install_data('widget/dev.sinty.clock.world.widget',
   install_dir: get_option('datadir') / 'singularity' / 'widgets'
 )
 
 service_conf = configuration_data()
+
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
+
 configure_file(
   input: 'data/dev.sinty.clock.service.in',
   output: 'dev.sinty.clock.service',
@@ -101,6 +130,7 @@ install_data('data/icons/dev.sinty.clock.svg',
 )
 
 iride = find_program('iride', required: get_option('iride'))
+
 if iride.found()
   custom_target('iride-icon',
     input: 'data/icons/iride/iride.json',

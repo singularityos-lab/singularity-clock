@@ -1,0 +1,551 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+/// Why an intent failed and what to answer.
+struct intentProblem {
+    kind sinty.IntentFailure
+    message String
+}
+
+fn invalid(message String) intentProblem { intentProblem { kind = .InvalidArgument message = text.Copy(message) } }
+
+fn notFound(message String) intentProblem { intentProblem { kind = .NotFound message = text.Copy(message) } }
+
+fn failed(message String) intentProblem { intentProblem { kind = .Failed message = text.Copy(message) } }
+
+/// The members the intents of Clock understand; absent ones stay empty.
+struct intentArguments {
+    words col.Map<String>
+    numbers col.Map<i64>
+    flags col.Map<bool>
+    days Option<texts.List>
+
+    fn word(self, key String) String {
+        var value = ""
+        discard self.words.Visit(key, fn(found String) void capture(&value) { value = texts.Trim(found) })
+        value
+    }
+
+    fn flag(self, key String) Option<bool> {
+        var value Option<bool> = .None
+        discard self.flags.Visit(key, fn(found bool) void capture(&value) { value = .Some(found) })
+        value
+    }
+
+    fn number(self, key String) i64 {
+        var value i64 = 0
+        discard self.numbers.Visit(key, fn(found i64) void capture(&value) { value = found })
+        value
+    }
+}
+
+fn readArguments(call sinty.AgentCall) intentArguments {
+    var source = sinty.AgentArguments(call)
+    var found = intentArguments {
+        words = col.NewMap<String>() numbers = col.NewMap<i64>() flags = col.NewMap<bool>() days = .None
+    }
+    for key in ["id", "time", "label", "action", "place"] {
+        match source.Take(key) {
+            Some(value): {
+                match json.TextOf(value) {
+                    Some(shown): found.words.Set(key, $shown)
+                    None: {}
+                }
+            }
+            None: {}
+        }
+    }
+    for key in ["hours", "minutes", "seconds"] {
+        match source.Take(key) {
+            Some(value): found.numbers.Set(key, json.IntOf(value))
+            None: {}
+        }
+    }
+    for key in ["enabled", "skip_next", "pomodoro"] {
+        match source.Take(key) {
+            Some(value): {
+                match value {
+                    Bool(on): found.flags.Set(key, on)
+                    _: {}
+                }
+            }
+            None: {}
+        }
+    }
+    match source.Take("days") {
+        Some(value): { found.days = .Some(dayWords($value)) }
+        None: {}
+    }
+    found
+}
+
+fn dayWords($value tree.Value) texts.List {
+    var words = texts.NewList()
+    match value {
+        Array(list): {
+            var items = list
+            while true {
+                const next = items.PopFront() else { break }
+                match json.TextOf(next) {
+                    Some(word): words.Append(texts.Lower(texts.Trim(word)))
+                    None: words.Append("")
+                }
+            }
+        }
+        Text(word): words.Append(texts.Lower(texts.Trim(word)))
+        _: words.Append("")
+    }
+    words
+}
+
+fn dayIds() texts.List { texts.Split("monday tuesday wednesday thursday friday saturday sunday", 32) }
+
+struct timeOfDay {
+    hour i32
+    minute i32
+}
+
+fn digitAt(value String, at u64) Option<i32> {
+    const code = texts.ByteAt(value, at)
+    if code < 48 || code > 57 return .None
+    match i32.From(code - 48) {
+        Ok(digit): .Some(digit)
+        Err(problem): {
+            discard problem
+            .None
+        }
+    }
+}
+
+/// Reads one or two digits, then optional minutes after a colon or a point, then an optional am or pm.
+fn parseTime(value String) Result<timeOfDay, intentProblem> {
+    const clean = texts.Lower(texts.Trim(value))
+    const size = text.ByteLen(clean)
+    const wrong = "give the time as HH:MM"
+    const first = digitAt(clean, 0) else { return .Err(invalid(wrong)) }
+    var hour = first
+    var at u64 = 1
+    match digitAt(clean, at) {
+        Some(digit): {
+            hour = hour * 10 + digit
+            at += 1
+        }
+        None: {}
+    }
+    var minute = 0
+    if at < size && (texts.ByteAt(clean, at) == 58 || texts.ByteAt(clean, at) == 46) {
+        const tens = digitAt(clean, at + 1) else { return .Err(invalid(wrong)) }
+        const units = digitAt(clean, at + 2) else { return .Err(invalid(wrong)) }
+        minute = tens * 10 + units
+        at += 3
+    }
+    const half = if at < size { texts.Trim(texts.Slice(clean, at, size)) } else { "" }
+    if half != "" && half != "am" && half != "pm" return .Err(invalid(wrong))
+    if half == "pm" && hour < 12 { hour += 12 }
+    if half == "am" && hour == 12 { hour = 0 }
+    if hour > 23 || minute > 59 return .Err(invalid(value + " is not a time of day"))
+    .Ok(timeOfDay { hour = hour minute = minute })
+}
+
+fn parseDays(words Option<texts.List>) Result<u32, intentProblem> {
+    var days u32 = 0
+    match words {
+        Some(list): {
+            var index = 0
+            while index < list.Len() {
+                const word = list.At(index)
+                index += 1
+                if word == "" || word == "once" continue
+                const mask = dayMask(word)
+                if mask == 0 return .Err(invalid(word + " is not a day"))
+                days = days | mask
+            }
+        }
+        None: {}
+    }
+    .Ok(days)
+}
+
+fn dayMask(word String) u32 {
+    if word == "weekdays" return weekdays()
+    if word == "weekends" return everyDay() - weekdays()
+    if word == "every day" || word == "everyday" || word == "daily" return everyDay()
+    const ids = dayIds()
+    var index = 0
+    var mask = monday()
+    while index < ids.Len() {
+        const day = ids.At(index)
+        if day == word || texts.Slice(day, 0, 3) == word return mask
+        mask = mask << 1
+        index += 1
+    }
+    0
+}
+
+fn dayNames(days u32) texts.List {
+    var names = texts.NewList()
+    const ids = dayIds()
+    var mask = monday()
+    var index = 0
+    while index < ids.Len() {
+        if (days & mask) != 0 { names.Append(ids.At(index)) }
+        mask = mask << 1
+        index += 1
+    }
+    names
+}
+
+fn alarmMembers(&out json.Writer, item alarm) void {
+    const next = item.nextRing(nowLocal())
+    out.SetMemberName("id")
+    out.AddStringValue(item.id)
+    out.SetMemberName("time")
+    out.AddStringValue(item.timeText())
+    out.SetMemberName("label")
+    out.AddStringValue(item.label)
+    out.SetMemberName("enabled")
+    out.AddBooleanValue(item.enabled)
+    out.SetMemberName("days")
+    out.BeginArray()
+    const names = dayNames(item.days)
+    var index = 0
+    while index < names.Len() {
+        out.AddStringValue(names.At(index))
+        index += 1
+    }
+    out.EndArray()
+    out.SetMemberName("repeats")
+    out.AddStringValue(item.daysText())
+    if !item.enabled return
+    const shown = next.FormatIso8601() else { "" }
+    out.SetMemberName("next")
+    out.AddStringValue(shown)
+    out.SetMemberName("next_skipped")
+    out.AddBooleanValue(alarmSkipped(item, next))
+}
+
+fn alarmObject(&out json.Writer, name String, item alarm) void {
+    out.SetMemberName(name)
+    out.BeginObject()
+    alarmMembers(&out, item)
+    out.EndObject()
+}
+
+fn matchAlarm(id String) Result<alarm, intentProblem> {
+    if id != "" {
+        match findAlarm(id) {
+            Some(found): { return .Ok(found) }
+            None: {}
+        }
+        const alarms = listAlarms()
+        var found Option<alarm> = .None
+        var index = 0
+        while index < alarms.Len() {
+            const item = col.At(alarms, index)
+            index += 1
+            const named = item.label != "" && gio.Utf8Casefold(item.label) == gio.Utf8Casefold(id)
+            if item.timeText() != id && !named continue
+            if found.IsSome() return .Err(invalid("more than one alarm matches " + id + ": use its id"))
+            found = .Some(item)
+        }
+        match found {
+            Some(item): { return .Ok(item) }
+            None: {}
+        }
+    }
+    .Err(notFound("no alarm " + id + "; list them with clock_alarms"))
+}
+
+fn timerReport() String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    const status = timerStateName()
+    out.SetMemberName("state")
+    out.AddStringValue(status)
+    out.SetMemberName("kind")
+    out.AddStringValue(currentTimerKind().id())
+    if status != "idle" {
+        out.SetMemberName("remaining_seconds")
+        out.AddIntValue(timerRemaining() / 1000000)
+        out.SetMemberName("duration_seconds")
+        out.AddIntValue(timerDuration() / 1000000)
+    }
+    out.SetMemberName("stopwatch")
+    out.BeginObject()
+    out.SetMemberName("running")
+    out.AddBooleanValue(stopwatchRunning())
+    out.SetMemberName("elapsed")
+    out.AddStringValue(stopwatchText(stopwatchElapsed(), true))
+    out.SetMemberName("laps")
+    out.AddIntValue(i64.From(stopwatchLaps().Len()))
+    out.EndObject()
+    out.EndObject()
+    out.Text()
+}
+
+fn zoneTime(zone String) Result<String, intentProblem> {
+    const found = gio.NewTimeZoneIdentifier(.Some(text.Copy(zone))) else {
+        return .Err(notFound("unknown time zone " + zone))
+    }
+    const now = gio.NewDateTimeNow(found) else { return .Err(failed("the clock cannot be read")) }
+    .Ok(timeFormat(now, "%Y-%m-%dT%H:%M:%S%:z"))
+}
+
+fn zoneRoot() String { "/usr/share/zoneinfo" }
+
+fn findZone(query String) Result<String, intentProblem> {
+    const want = gio.Utf8Casefold(texts.Replace(texts.Trim(query), " ", "_"))
+    if want == "" return .Err(invalid("give a city or a time zone"))
+    if text.Contains(query, "/") {
+        match gio.NewTimeZoneIdentifier(.Some(texts.Trim(query))) {
+            Some(zone): { return .Ok(zone.GetIdentifier()) }
+            None: {}
+        }
+    }
+    var best = ""
+    var stack = texts.NewList()
+    stack.Append(zoneRoot())
+    while stack.Len() > 0 {
+        const current = stack.At(stack.Len() - 1)
+        stack = stack.WithoutAt(stack.Len() - 1)
+        const opened = fs.OpenDir(current) else { continue }
+        var reader = opened
+        while true {
+            const next = reader.Next() else { break }
+            const name = next else { break }
+            if name == "." || name == ".." || name == "posix" || name == "right" continue
+            const path = current + "/" + name
+            const directory = fs.IsDirectory(path) else { false }
+            if directory {
+                stack.Append($path)
+                continue
+            }
+            if gio.Utf8Casefold(name) != want continue
+            const id = texts.Slice(path, text.ByteLen(zoneRoot()) + 1, text.ByteLen(path))
+            if best == "" || text.ByteLen(id) < text.ByteLen(best) { best = id }
+        }
+    }
+    if best == "" return .Err(notFound("no time zone for " + query))
+    .Ok(best)
+}
+
+fn answer(call sinty.AgentCall, result Result<String, intentProblem>) void {
+    match result {
+        Ok(found): sinty.ReplyIntent(call, found)
+        Err(problem): sinty.FailIntent(call, problem.kind, problem.message)
+    }
+}
+
+fn addIntent(
+    host sinty.AppHost, name String, description String, schema String, risk sinty.IntentRisk,
+    $work fn(intentArguments) Result<String, intentProblem>
+) void {
+    host.AddIntent(name, description, schema, risk, fn(call sinty.AgentCall) void capture($work) {
+        answer(call, work(readArguments(call)))
+    })
+}
+
+fn reportAlarms(arguments intentArguments) Result<String, intentProblem> {
+    discard arguments
+    var out = json.NewWriter(false)
+    out.BeginArray()
+    const alarms = listAlarms()
+    var index = 0
+    while index < alarms.Len() {
+        out.BeginObject()
+        alarmMembers(&out, col.At(alarms, index))
+        out.EndObject()
+        index += 1
+    }
+    out.EndArray()
+    .Ok(out.Text())
+}
+
+fn createAlarm(arguments intentArguments) Result<String, intentProblem> {
+    const at = parseTime(arguments.word("time")) else problem { return .Err(problem) }
+    const days = parseDays(arguments.days) else problem { return .Err(problem) }
+    const id = addAlarm(at.hour, at.minute, days, arguments.word("label"))
+    const added = findAlarm(id) else { return .Err(failed("the alarm was not saved")) }
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    alarmMembers(&out, added)
+    out.SetMemberName("undo")
+    out.AddStringValue("clock_remove_alarm with id " + added.id)
+    out.EndObject()
+    .Ok(out.Text())
+}
+
+fn changeAlarm(arguments intentArguments) Result<String, intentProblem> {
+    const found = matchAlarm(arguments.word("id")) else problem { return .Err(problem) }
+    var item = found
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    alarmObject(&out, "before", item)
+    if arguments.words.Has("time") {
+        const at = parseTime(arguments.word("time")) else problem { return .Err(problem) }
+        item.hour = at.hour
+        item.minute = at.minute
+    }
+    if arguments.days.IsSome() {
+        const days = parseDays(arguments.days) else problem { return .Err(problem) }
+        item.days = days
+    }
+    if arguments.words.Has("label") { item.label = arguments.word("label") }
+    match arguments.flag("enabled") {
+        Some(on): { item.enabled = on }
+        None: {}
+    }
+    updateAlarm(item)
+    match arguments.flag("skip_next") {
+        Some(on): setAlarmSkipped(item, on)
+        None: {}
+    }
+    const now = findAlarm(item.id) else { return .Err(failed("the alarm disappeared")) }
+    alarmObject(&out, "after", now)
+    out.EndObject()
+    .Ok(out.Text())
+}
+
+fn deleteAlarm(arguments intentArguments) Result<String, intentProblem> {
+    const item = matchAlarm(arguments.word("id")) else problem { return .Err(problem) }
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    alarmObject(&out, "removed", item)
+    out.SetMemberName("undo")
+    out.AddStringValue("clock_add_alarm with time " + item.timeText() + ", days [" + texts.Join(dayNames(item.days), ", ") +
+        "], label \"" + item.label + "\"")
+    out.EndObject()
+    removeAlarm(item.id)
+    if findAlarm(item.id).IsSome() return .Err(failed("the alarm is still there"))
+    .Ok(out.Text())
+}
+
+fn beginTimer(arguments intentArguments) Result<String, intentProblem> {
+    const pomodoro = arguments.flag("pomodoro") else { false }
+    if pomodoro {
+        startPomodoro()
+    } else {
+        const total = arguments.number("hours") * 3600 + arguments.number("minutes") * 60 + arguments.number("seconds")
+        if total <= 0 || total > 24 * 3600 return .Err(invalid("the timer must be between 1 second and 24 hours"))
+        const seconds = i32.From(total) else { return .Err(invalid("the timer must be between 1 second and 24 hours")) }
+        startTimer(seconds)
+    }
+    if !timerRunning() return .Err(failed("the timer did not start"))
+    .Ok(timerReport())
+}
+
+fn controlTimer(arguments intentArguments) Result<String, intentProblem> {
+    const command = arguments.word("action")
+    if !runTimerCommand(command) return .Err(invalid("unknown action"))
+    .Ok(timerReport())
+}
+
+fn runTimerCommand(command String) bool {
+    if command == "pause" {
+        pauseTimer()
+        return true
+    }
+    if command == "resume" {
+        resumeTimer()
+        return true
+    }
+    if command == "cancel" {
+        cancelTimer()
+        return true
+    }
+    if command == "stopwatch_start" {
+        startStopwatch()
+        return true
+    }
+    if command == "stopwatch_stop" {
+        stopStopwatch()
+        return true
+    }
+    if command == "stopwatch_lap" {
+        lapStopwatch()
+        return true
+    }
+    if command == "stopwatch_reset" {
+        resetStopwatch()
+        return true
+    }
+    false
+}
+
+fn zoneMembers(&out json.Writer, zone String) Result<void, intentProblem> {
+    const time = zoneTime(zone) else problem { return .Err(problem) }
+    out.BeginObject()
+    out.SetMemberName("zone")
+    out.AddStringValue(zone)
+    out.SetMemberName("time")
+    out.AddStringValue(time)
+    out.EndObject()
+    .Ok
+}
+
+fn reportWorld(arguments intentArguments) Result<String, intentProblem> {
+    var zones = worldClocks()
+    const place = arguments.word("place")
+    if place != "" {
+        const zone = findZone(place) else problem { return .Err(problem) }
+        zones = texts.NewList()
+        zones.Append($zone)
+    }
+    var out = json.NewWriter(false)
+    out.BeginArray()
+    var index = 0
+    while index < zones.Len() {
+        zoneMembers(&out, zones.At(index)) else problem { return .Err(problem) }
+        index += 1
+    }
+    out.EndArray()
+    .Ok(out.Text())
+}
+
+fn createWorldClock(arguments intentArguments) Result<String, intentProblem> {
+    const zone = findZone(arguments.word("place")) else problem { return .Err(problem) }
+    saveWorldClock(zone)
+    if !worldClocks().Contains(zone) return .Err(failed("the clock was not saved"))
+    var out = json.NewWriter(false)
+    zoneMembers(&out, zone) else problem { return .Err(problem) }
+    .Ok(out.Text())
+}
+
+fn installIntents(host sinty.AppHost) void {
+    const nothing = "{\"type\":\"object\",\"properties\":{}}"
+    const id = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+    const days = "\"days\":{\"type\":[\"string\",\"array\"],\"items\":{\"type\":\"string\"}},\"label\":{\"type\":\"string\"}"
+    addIntent(host, "clock_alarms", "List the alarms with their time, repeat days, label, whether they are on and when each rings next.",
+        nothing, .Read, reportAlarms)
+    addIntent(host, "clock_add_alarm", "Add an alarm at a time of day (HH:MM, 24 hours or with am/pm). days is once (default), weekdays, weekends, every day, or a list of weekday names.",
+        "{\"type\":\"object\",\"properties\":{\"time\":{\"type\":\"string\"}," + days + "},\"required\":[\"time\"]}",
+        .Undoable, createAlarm)
+    addIntent(host, "clock_set_alarm", "Change an alarm found by id, time or label: turn it on or off, skip or unskip its next ring, or move its time, days or label.",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"skip_next\":{\"type\":\"boolean\"},\"time\":{\"type\":\"string\"}," + days + "},\"required\":[\"id\"]}",
+        .Undoable, changeAlarm)
+    addIntent(host, "clock_remove_alarm", "Delete an alarm found by id, time or label.", id, .Undoable, deleteAlarm)
+    addIntent(host, "clock_timer", "The countdown timer and stopwatch state.", nothing, .Read,
+        fn(arguments intentArguments) Result<String, intentProblem> {
+            discard arguments
+            .Ok(timerReport())
+        })
+    addIntent(host, "clock_start_timer", "Start the countdown timer for hours, minutes and seconds added together, or a focus session when pomodoro is true. It replaces a running timer.",
+        "{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\"},\"minutes\":{\"type\":\"integer\"},\"seconds\":{\"type\":\"integer\"},\"pomodoro\":{\"type\":\"boolean\"}}}",
+        .Undoable, beginTimer)
+    addIntent(host, "clock_timer_control", "Pause, resume or cancel the countdown timer, or start, stop, lap or reset the stopwatch.",
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"cancel\",\"stopwatch_start\",\"stopwatch_stop\",\"stopwatch_lap\",\"stopwatch_reset\"]}},\"required\":[\"action\"]}",
+        .Undoable, controlTimer)
+    addIntent(host, "clock_world", "The world clocks saved in Clock with the time there now, or the time now in any city or time zone when place is given.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"}}}", .Read, reportWorld)
+    addIntent(host, "clock_add_world", "Add a world clock for a city or time zone.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"}},\"required\":[\"place\"]}", .Undoable, createWorldClock)
+}

@@ -1,0 +1,125 @@
+package main
+
+import reals
+import std.format
+import std.text
+import texts
+
+/// What the countdown runs for.
+enum timerKind {
+    Timer
+    Focus
+    ShortBreak
+    LongBreak
+}
+
+methods timerKind {
+    fn id(self) String {
+        match self {
+            Focus: "focus"
+            ShortBreak: "short-break"
+            LongBreak: "long-break"
+            Timer: "timer"
+        }
+    }
+
+    fn isPomodoro(self) bool {
+        match self {
+            Timer: false
+            _: true
+        }
+    }
+
+    fn isBreak(self) bool {
+        match self {
+            ShortBreak: true
+            LongBreak: true
+            _: false
+        }
+    }
+}
+
+fn timerKindOf(id String) timerKind {
+    if id == "focus" return .Focus
+    if id == "short-break" return .ShortBreak
+    if id == "long-break" return .LongBreak
+    .Timer
+}
+
+fn wholeSeconds(usec i64) i64 {
+    if usec <= 0 return 0
+    (usec + 999999) / 1000000
+}
+
+fn twoDigits(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}
+
+fn countdownText(usec i64) String {
+    const total = wholeSeconds(usec)
+    const minutes = twoDigits(total / 60 % 60) + ":" + twoDigits(total % 60)
+    if total >= 3600 return format.I64(total / 3600) + ":" + minutes
+    minutes
+}
+
+fn compactText(usec i64) String {
+    const total = wholeSeconds(usec)
+    if total >= 3600 return countdownText(usec)
+    format.I64(total / 60 % 60) + ":" + twoDigits(total % 60)
+}
+
+fn positive(value i64) i64 {
+    if value < 0 return 0
+    value
+}
+
+fn remainingTime(state String, endTime i64, remaining i64, now i64) i64 {
+    if state == "running" return positive(endTime - now)
+    if state == "paused" return positive(remaining)
+    0
+}
+
+fn timeFraction(left i64, duration i64) f64 {
+    if duration <= 0 return 0.0
+    reals.Clamped(reals.Of(left) / reals.Of(duration), 0.0, 1.0)
+}
+
+/// Focus sessions with breaks in between.
+struct pomodoroCycle {
+    focusMinutes i32
+    shortBreakMinutes i32
+    longBreakMinutes i32
+    roundsBeforeLongBreak i32
+    completed i32
+
+    fn minutesFor(self, kind timerKind) i32 {
+        match kind {
+            Focus: self.focusMinutes
+            ShortBreak: self.shortBreakMinutes
+            LongBreak: self.longBreakMinutes
+            Timer: 0
+        }
+    }
+
+    /// Counts a finished session and returns the break that follows it.
+    fn nextAfter(&self, finished timerKind) Option<timerKind> {
+        match finished {
+            Focus: {}
+            _: { return .None }
+        }
+        self.completed += 1
+        var every = self.roundsBeforeLongBreak
+        if every < 1 { every = 1 }
+        if self.completed % every == 0 return .Some(.LongBreak)
+        .Some(.ShortBreak)
+    }
+
+    fn reset(&self) void { self.completed = 0 }
+
+    fn restore(&self, count i32) void { self.completed = count }
+}
+
+fn newPomodoroCycle() pomodoroCycle {
+    pomodoroCycle { focusMinutes = 25 shortBreakMinutes = 5 longBreakMinutes = 15 roundsBeforeLongBreak = 4 completed = 0 }
+}

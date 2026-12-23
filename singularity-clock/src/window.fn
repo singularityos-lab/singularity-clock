@@ -1,0 +1,79 @@
+package main
+
+import sinty
+import sit
+
+struct clockWindow {
+    window sinty.AppWindow
+    stack sit.Stack
+    alarms alarmsView
+    world worldView
+    add sit.Button
+
+    fn updateAdd(self) void {
+        const page = self.stack.GetVisibleChildName()
+        self.add.SetVisible(page == "alarms" || page == "world")
+        self.window.SetChoice("view", page)
+    }
+
+    fn show(self, page String) void {
+        if self.stack.GetChildByName(page).IsSome() { self.stack.SetVisibleChildName(page) }
+    }
+
+    fn newAlarm(self) void {
+        self.stack.SetVisibleChildName("alarms")
+        self.alarms.addAlarm()
+    }
+
+    fn addCity(self) void {
+        self.stack.SetVisibleChildName("world")
+        self.world.addCity()
+    }
+}
+
+fn parentWindow(widget sit.Widget) Option<sit.Window> {
+    const root = widget.GetRoot() else { return .None }
+    root.AsWindow()
+}
+
+fn newClockWindow(host sinty.AppHost) clockWindow {
+    const window = host.NewWindow(tr("Clock"), 460, 620)
+    const box = sit.NewBox(.Vertical, 0)
+    const stack = sit.NewStack()
+    stack.SetVexpand(true)
+    stack.SetTransitionType(.Crossfade)
+    box.Append(stack)
+
+    const alarms = newAlarmsView()
+    const world = newWorldView()
+    discard stack.AddTitled(alarms.root, "alarms", tr("Alarms"))
+    discard stack.AddTitled(world.root, "world", tr("World"))
+    discard stack.AddTitled(newStopwatchView().root, "stopwatch", tr("Stopwatch"))
+    discard stack.AddTitled(newTimerView().root, "timer", tr("Timer"))
+
+    const switcher = sinty.NewBubbleSwitcher()
+    switcher.SetStack(stack)
+    window.AddBubbleWidget(switcher.Root)
+    const add = window.AddBubbleIcon("list-add-symbolic", tr("Add"), fn() void capture(stack, alarms, world) {
+        if stack.GetVisibleChildName() == "alarms" {
+            alarms.addAlarm()
+        } else {
+            world.addCity()
+        }
+    })
+
+    const clock = clockWindow { window = window stack = stack alarms = alarms world = world add = add }
+    clock.show(clockSettings().GetString("last-view"))
+    window.AddCommand("new-alarm", fn() void capture(clock) { clock.newAlarm() })
+    window.AddCommand("add-city", fn() void capture(clock) { clock.addCity() })
+    window.AddChoiceCommand("view", "alarms", fn(page String) void capture(clock) { clock.show(page) })
+    window.AddCommand("close", fn() void capture(window) { window.Window.Close() })
+    discard stack.OnVisibleChildName(fn() void capture(clock) {
+        discard clockSettings().SetString("last-view", clock.stack.GetVisibleChildName())
+        clock.updateAdd()
+    })
+    clock.updateAdd()
+    stack.AddCssClass("clock-pages")
+    window.SetContent(box)
+    clock
+}

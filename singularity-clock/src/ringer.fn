@@ -1,0 +1,127 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.fs
+import std.text
+
+struct ringerState {
+    media Option<sit.MediaFile>
+    player Option<sinty.CommandProcess>
+    stop u32
+    active bool
+    id String
+}
+
+@threadlocal
+var ringer ringerState = ringerState { media = .None player = .None stop = 0 active = false id = "" }
+
+fn notificationId() String { "ringing" }
+
+/// The alarm or timer that rings, empty in silence.
+fn ringingId() String { ringer.With(fn(held ringerState) String { text.Copy(held.id) }) }
+
+/// Plays the alarm sound and shows a notification for some minutes at most.
+fn ring(id String, title String, body String, snoozable bool, minutes i32) void {
+    stopRinging()
+    ringer.Edit(fn(&held ringerState) void capture(id) {
+        held.active = true
+        held.id = text.Copy(id)
+    })
+    updateHold()
+    playSound()
+
+    var notification = sinty.NewAppNotification(title)
+    notification.Body = text.Copy(body)
+    notification.Priority = .Urgent
+    notification.Icon = "dev.sinty.clock"
+    notification.SetDefaultAction("app.show", .None)
+    notification.AddButton(tr("Stop"), "app.stop-ringing", .Some(sinty.VariantText(id)))
+    if snoozable { notification.AddButton(tr("Snooze"), "app.snooze", .Some(sinty.VariantText(id))) }
+    clockHost().Application.SendNotification(notificationId(), notification)
+
+    const seconds = u32.From(minutes * 60) else { 300 }
+    const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool {
+        ringer.Edit(fn(&held ringerState) void { held.stop = 0 })
+        stopRinging()
+        false
+    })
+    ringer.Edit(fn(&held ringerState) void capture(source) { held.stop = source })
+}
+
+fn stopRinging() void {
+    var media Option<sit.MediaFile> = .None
+    var player Option<sinty.CommandProcess> = .None
+    const source = ringer.Edit(fn(&held ringerState) u32 capture(&media, &player) {
+        held.active = false
+        held.id = ""
+        media = replace held.media with .None
+        player = replace held.player with .None
+        const armed u32 = held.stop
+        held.stop = 0
+        armed
+    })
+    updateHold()
+    if source != 0 { discard sit.RemoveSource(source) }
+    match media {
+        Some(found): found.SetPlaying(false)
+        None: {}
+    }
+    match player {
+        Some(found): found.ForceExit()
+        None: {}
+    }
+    clockHost().Application.WithdrawNotification(notificationId())
+}
+
+fn soundPath() String {
+    for path in [
+        "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+        "/usr/share/sounds/freedesktop/stereo/complete.oga"
+    ] {
+        const present = fs.Exists(path) else { false }
+        if present return text.Copy(path)
+    }
+    ""
+}
+
+fn playSound() void {
+    const path = soundPath()
+    if path == "" return
+    const media = sit.NewMediaFileForFilename(path)
+    media.SetLoop(true)
+    ringer.Edit(fn(&held ringerState) void capture(media) { held.media = .Some(media) })
+    discard media.OnNotifyError(fn() void capture(media, $path) {
+        if media.GetError().IsNone() return
+        const playing = ringer.Edit(fn(&held ringerState) bool {
+            const present = held.media.IsSome()
+            held.media = .None
+            present
+        })
+        if playing { playWithCommand(path) }
+    })
+    media.Play()
+}
+
+fn playWithCommand(path String) void {
+    if !ringer.With(fn(held ringerState) bool { held.active }) return
+    var program = gio.FindProgramInPath("pw-play")
+    if program == "" { program = gio.FindProgramInPath("paplay") }
+    if program == "" return
+    var argv = col.NewVec<String>()
+    argv.Push($program)
+    argv.Push(text.Copy(path))
+    const started = sinty.LaunchSubprocess(argv, 0, col.NewVec<String>()) else problem {
+        sit.Warning("", "Clock: cannot play the alarm sound: " + problem)
+        return
+    }
+    const again = text.Copy(path)
+    started.Wait(fn(finished bool) void capture($again) {
+        discard finished
+        ringer.Edit(fn(&held ringerState) void { held.player = .None })
+        playWithCommand(again)
+    })
+    ringer.Edit(fn(&held ringerState) void capture(started) { held.player = .Some(started.Clone()) })
+}

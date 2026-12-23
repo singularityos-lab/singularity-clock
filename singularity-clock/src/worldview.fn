@@ -1,0 +1,261 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+struct cityRow {
+    row sinty.ActionRow
+    zone gio.TimeZone
+    time sit.Label
+}
+
+struct worldView {
+    root sit.Box
+    localTime sit.Label
+    localDate sit.Label
+    group sinty.PreferencesGroup
+}
+
+@threadlocal
+var worldTick u32 = 0
+
+fn worldClocks() texts.List { clockSettings().GetStrv("world-clocks") }
+
+fn cityName(zone String) String {
+    const parts = texts.Split(zone, 47)
+    texts.Replace(parts.At(parts.Len() - 1), "_", " ")
+}
+
+fn timeFormat(when gio.DateTime, pattern String) String {
+    const shown = when.Format(pattern) else { return "" }
+    shown
+}
+
+fn newWorldView() worldView {
+    const root = sit.NewBox(.Vertical, 0)
+    const body = sit.NewBox(.Vertical, 20)
+    body.AddCssClass("clock-view")
+    const localTime = sit.NewLabel("")
+    localTime.AddCssClass("clock-hero")
+    const localDate = sit.NewLabel("")
+    localDate.AddCssClass("clock-hero-caption")
+    body.Append(localTime)
+    body.Append(localDate)
+    const group = sinty.NewPreferencesGroup(tr("Cities"))
+    body.Append(group.Root)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(body)
+    root.Append(scroll)
+
+    const panel = worldView { root = root localTime = localTime localDate = localDate group = group }
+    const watch = clockSettings().OnChanged("world-clocks", fn(key String) void capture(panel) {
+        discard key
+        panel.rebuild()
+    })
+    discard root.OnDestroy(fn() void capture(watch) { clockSettings().Disconnect(watch) })
+    panel.rebuild()
+
+    discard root.OnMap(fn() void capture(panel) {
+        panel.refresh()
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(panel) {
+            panel.refresh()
+            true
+        })
+        worldTick.Edit(fn(&held u32) void capture(source) { held = source })
+    })
+    discard root.OnUnmap(fn() void {
+        const source = worldTick.Edit(fn(&held u32) u32 {
+            var armed u32 = 0
+            armed = held + 0
+            held = 0
+            armed
+        })
+        if source != 0 { discard sit.RemoveSource(source) }
+    })
+    panel
+}
+
+@threadlocal
+var cityRows col.Vec<cityRow> = col.NewVec<cityRow>()
+
+methods worldView {
+    fn addCity(self) void { openCityDialog() }
+
+    fn rebuild(self) void {
+        self.group.Clear()
+        cityRows.Edit(fn(&held col.Vec<cityRow>) void { held.Clear() })
+        const zones = worldClocks()
+        var index = 0
+        while index < zones.Len() {
+            const city = newCityRow(zones.At(index))
+            self.group.AddRow(city.row.AsWidget())
+            var pending Option<cityRow> = .Some(city)
+            cityRows.Edit(fn(&held col.Vec<cityRow>) void capture(&pending) {
+                match replace pending with .None {
+                    Some(found): held.Push($found)
+                    None: {}
+                }
+            })
+            index += 1
+        }
+        self.group.Root.SetVisible(zones.Len() > 0)
+        self.refresh()
+    }
+
+    fn refresh(self) void {
+        const now = nowLocal()
+        self.localTime.SetLabel(timeFormat(now, "%H:%M"))
+        self.localDate.SetLabel(timeFormat(now, tr("%A %e %B")))
+        cityRows.With(fn(held col.Vec<cityRow>) void capture(now) {
+            held.Each(fn(index i32, city cityRow) void capture(now) {
+                discard index
+                refreshCity(city, now)
+            })
+        })
+    }
+}
+
+fn newCityRow(zone String) cityRow {
+    const row = sinty.NewActionRow(cityName(zone), texts.Replace(zone, "_", " "))
+    const time = sit.NewLabel("")
+    time.AddCssClass("clock-city-time")
+    time.SetValign(.Center)
+    const remove = flatButton("user-trash-symbolic", tr("Remove"))
+    const removed = text.Copy(zone)
+    discard remove.OnClicked(fn() void capture($removed) {
+        const zones = worldClocks()
+        var kept = texts.NewList()
+        var index = 0
+        while index < zones.Len() {
+            if !text.Equal(zones.At(index), removed) { kept.Append(zones.At(index)) }
+            index += 1
+        }
+        discard clockSettings().SetStrv("world-clocks", kept)
+    })
+    row.AddSuffix(time)
+    row.AddSuffix(remove)
+    const found = gio.NewTimeZoneIdentifier(.Some(text.Copy(zone))) else { gio.NewTimeZoneUtc() }
+    cityRow { row = row zone = found time = time }
+}
+
+/// Writes how far a city is, such as Tomorrow and +5:30h.
+fn cityDifference(dayDelta i32, offsetMinutes i64) String {
+    var delta = dayDelta
+    if dayDelta > 1 { delta = -1 }
+    if dayDelta < -1 { delta = 1 }
+    var day = tr("Today")
+    if delta > 0 { day = tr("Tomorrow") }
+    if delta < 0 { day = tr("Yesterday") }
+    if offsetMinutes == 0 return day + "  ·  " + tr("Same time")
+    var distance = offsetMinutes
+    var sign = "+"
+    if offsetMinutes < 0 {
+        distance = 0 - offsetMinutes
+        sign = "-"
+    }
+    var shown = sign + format.I64(distance / 60)
+    if distance % 60 != 0 { shown = shown + ":" + twoDigits(distance % 60) }
+    day + "  ·  " + shown + "h"
+}
+
+fn refreshCity(city cityRow, now gio.DateTime) void {
+    const there = now.ToTimezone(city.zone) else { return }
+    city.time.SetLabel(timeFormat(there, "%H:%M"))
+    const offset = (there.GetUtcOffset() - now.GetUtcOffset()) / (60 * second())
+    city.row.SetSubtitle(cityDifference(there.GetDayOfYear() - now.GetDayOfYear(), offset))
+}
+
+fn openCityDialog() void {
+    const dialog = sinty.NewApplicationDialog(.Some(clockHost().Application.Native), tr("Add City"), 380, true)
+    dialog.Window.SetDefaultSize(380, 460)
+
+    const body = sit.NewBox(.Vertical, 12)
+    body.SetMarginTop(8)
+    body.SetMarginBottom(16)
+    body.SetMarginStart(16)
+    body.SetMarginEnd(16)
+
+    const search = sinty.NewSearchEntry(tr("Search for a city"))
+    body.Append(search.Root)
+    const field = search.Entry
+
+    const list = sit.NewListBox()
+    list.AddCssClass("content")
+    list.SetSelectionMode(.None)
+    list.SetActivateOnSingleClick(true)
+    const zones = loadZones()
+    var index = 0
+    while index < zones.Len() {
+        const zone = zones.At(index)
+        const label = sit.NewLabel(cityName(zone))
+        label.SetHalign(.Start)
+        label.SetMarginTop(8)
+        label.SetMarginBottom(8)
+        label.SetMarginStart(12)
+        label.SetTooltipText(zone)
+        const row = sit.NewListBoxRow()
+        row.SetChild(label)
+        sinty.SetWidgetData(row, "zone", zone)
+        list.Append(row)
+        index += 1
+    }
+    list.SetFilterFunc(fn(row sit.ListBoxRow) bool capture(field) {
+        const term = gio.Utf8Casefold(texts.Trim(field.GetText()))
+        if text.IsEmpty(term) return true
+        const zone = sinty.WidgetData(row, "zone") else { return false }
+        text.Contains(gio.Utf8Casefold(texts.Replace(zone, "_", " ")), term)
+    })
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void capture(dialog) {
+        const zone = sinty.WidgetData(row, "zone") else { return }
+        saveWorldClock(zone)
+        dialog.CloseDialog()
+    })
+    discard field.OnSearchChanged(fn() void capture(list) { list.InvalidateFilter() })
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(list)
+    body.Append(scroll)
+    dialog.Content.Append(body)
+    dialog.OpenDialog()
+}
+
+fn saveWorldClock(zone String) void {
+    var zones = worldClocks()
+    if zones.Contains(zone) return
+    zones.Append(text.Copy(zone))
+    discard clockSettings().SetStrv("world-clocks", zones)
+}
+
+fn loadZones() texts.List {
+    var zones = col.NewVec<String>()
+    for path in ["/usr/share/zoneinfo/zone1970.tab", "/usr/share/zoneinfo/zone.tab"] {
+        const contents = sinty.TryReadTextFile(path) else { continue }
+        const lines = texts.Split(contents, 10)
+        var index = 0
+        while index < lines.Len() {
+            const line = lines.At(index)
+            index += 1
+            if text.StartsWith(line, "#") || texts.Trim(line) == "" continue
+            const fields = texts.Split(line, 9)
+            if fields.Len() >= 3 { zones.Push(fields.At(2)) }
+        }
+        break
+    }
+    zones.Sort(fn(left String, right String) i32 { text.Compare(cityName(left), cityName(right)) })
+    var sorted = texts.NewList()
+    zones.Each(fn(index i32, zone String) void capture(&sorted) {
+        discard index
+        sorted.Append(text.Copy(zone))
+    })
+    sorted
+}

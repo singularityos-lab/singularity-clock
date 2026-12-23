@@ -1,0 +1,201 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import std.text
+import texts
+
+struct dockState {
+    bus Option<sinty.Bus>
+    subscription u32
+    watch u32
+    tick u32
+    alarm u32
+    last String
+}
+
+@threadlocal
+var dock dockState = dockState { bus = .None subscription = 0 watch = 0 tick = 0 alarm = 0 last = "" }
+
+fn dockBus() Option<sinty.Bus> {
+    dock.With(fn(held dockState) Option<sinty.Bus> {
+        match held.bus {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    })
+}
+
+/// Shows the timer or the next alarm beside the dock icon.
+fn startDockStatus(bus sinty.Bus) void {
+    const subscription = bus.Subscribe("dev.sinty.Dock", "dev.sinty.Dock", "ActionInvoked", "/dev/sinty/Dock", "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            const id = texts.Replace(texts.Lower(parameters.At(0).Text()), ".desktop", "")
+            if id == clockId() { dockAction(parameters.At(1).Text()) }
+        })
+    const kept = bus.Share()
+    dock.Edit(fn(&held dockState) void capture(kept, subscription) {
+        held.bus = .Some(kept.Share())
+        held.subscription = subscription
+    })
+    const watch = bus.WatchName("dev.sinty.Dock", fn(present bool) void {
+        if !present return
+        dock.Edit(fn(&held dockState) void { held.last = "" })
+        updateDock()
+    })
+    dock.Edit(fn(&held dockState) void capture(watch) { held.watch = watch })
+    discard timerRunningChanged().Connect(fn() void { updateDock() })
+    discard timerPausedChanged().Connect(fn() void { updateDock() })
+    discard alarmsChanged().Connect(fn() void { updateDock() })
+    updateDock()
+}
+
+fn stopDockStatus() void {
+    var tick u32 = 0
+    var alarm u32 = 0
+    var subscription u32 = 0
+    var watch u32 = 0
+    dock.Edit(fn(&held dockState) void capture(&tick, &alarm, &subscription, &watch) {
+        tick = held.tick
+        alarm = held.alarm
+        subscription = held.subscription
+        watch = held.watch
+        held.tick = 0
+        held.alarm = 0
+        held.subscription = 0
+        held.watch = 0
+    })
+    if tick != 0 { discard sit.RemoveSource(tick) }
+    if alarm != 0 { discard sit.RemoveSource(alarm) }
+    const bus = dockBus() else { return }
+    if subscription != 0 { bus.Unsubscribe(subscription) }
+    if watch != 0 { bus.Unsubscribe(watch) }
+}
+
+fn dockAction(name String) void {
+    if name == "timer-pause" {
+        toggleTimer()
+        return
+    }
+    if name == "timer-stop" {
+        stopTimer()
+        return
+    }
+    if name == "next-alarm" { openView("alarms") }
+}
+
+fn dockWidget(kind String, &properties sinty.VariantBuilder) sinty.Variant {
+    sinty.VariantTuple2(sinty.VariantText(kind), properties.End())
+}
+
+fn dockButton(id String, icon String, tooltip String) sinty.Variant {
+    var properties = sinty.NewVariantBuilder("a{sv}")
+    properties.AddEntry("id", sinty.VariantText(id))
+    properties.AddEntry("icon", sinty.VariantText(icon))
+    properties.AddEntry("tooltip", sinty.VariantText(tooltip))
+    dockWidget("button", &properties)
+}
+
+fn updateDock() void {
+    const timerOn = timerRunning() || timerPaused()
+    const tick = dock.With(fn(held dockState) u32 { held.tick })
+    if timerOn && tick == 0 {
+        const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool {
+            updateDock()
+            true
+        })
+        dock.Edit(fn(&held dockState) void capture(source) { held.tick = source })
+    }
+    if !timerOn && tick != 0 {
+        discard sit.RemoveSource(tick)
+        dock.Edit(fn(&held dockState) void { held.tick = 0 })
+    }
+    const bus = dockBus() else { return }
+    if timerOn {
+        showDockTimer(bus)
+        return
+    }
+    showDockAlarm(bus)
+}
+
+fn showDockTimer(bus sinty.Bus) void {
+    const left = timerRemaining()
+    const shown = stopwatchText(left + second() - 1, false)
+    const paused = timerPaused()
+    var widgets = sinty.NewVariantBuilder("a(sa{sv})")
+    var progress = sinty.NewVariantBuilder("a{sv}")
+    progress.AddEntry("id", sinty.VariantText("timer"))
+    progress.AddEntry("fraction", sinty.VariantDouble(timerFraction()))
+    progress.AddEntry("diameter", sinty.VariantInt32(28))
+    progress.AddEntry("color", sinty.VariantText(sinty.CurrentAccentHex()))
+    progress.AddEntry("tooltip", sinty.VariantText(i18n.Fill1(if paused { tr("Timer paused, %s left") } else { tr("Timer, %s left") }, shown)))
+    widgets.Add(dockWidget("circular_progress", &progress))
+    var label = sinty.NewVariantBuilder("a{sv}")
+    label.AddEntry("id", sinty.VariantText("timer-left"))
+    label.AddEntry("label", sinty.VariantText(shown))
+    widgets.Add(dockWidget("label", &label))
+    if paused {
+        widgets.Add(dockButton("timer-pause", "media-playback-start-symbolic", tr("Resume")))
+    } else {
+        widgets.Add(dockButton("timer-pause", "media-playback-pause-symbolic", tr("Pause")))
+    }
+    widgets.Add(dockButton("timer-stop", "media-playback-stop-symbolic", tr("Cancel Timer")))
+    publishDock(bus, "timer:" + shown + ":" + (if paused { "true" } else { "false" }), widgets.End())
+}
+
+fn showDockAlarm(bus sinty.Bus) void {
+    const next = nextAlarm(false) else {
+        const cleared = dock.Edit(fn(&held dockState) bool {
+            const shown = !text.IsEmpty(held.last)
+            held.last = ""
+            shown
+        })
+        if cleared {
+            bus.CallWith("dev.sinty.Dock", "/dev/sinty/Dock", "dev.sinty.Dock", "ClearSuffix",
+                sinty.VariantTuple1(sinty.VariantText(clockId())), sinty.BusCallNoAutoStart(), 2000, ignoreReply())
+        }
+        return
+    }
+    const armed = dock.With(fn(held dockState) u32 { held.alarm })
+    if armed != 0 { discard sit.RemoveSource(armed) }
+    const wait = next.when.Difference(nowLocal()) / second() + 1
+    const seconds = u32.From(limited(wait, 1, 3600)) else { 3600 }
+    const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool {
+        dock.Edit(fn(&held dockState) void { held.alarm = 0 })
+        updateDock()
+        false
+    })
+    dock.Edit(fn(&held dockState) void capture(source) { held.alarm = source })
+    const shown = padded(next.when.GetHour()) + ":" + padded(next.when.GetMinute())
+    const day = timeFormat(next.when, "%A")
+    var bubble = sinty.NewVariantBuilder("a{sv}")
+    bubble.AddEntry("id", sinty.VariantText("next-alarm"))
+    bubble.AddEntry("icon", sinty.VariantText("alarm-symbolic"))
+    bubble.AddEntry("label", sinty.VariantText(shown))
+    var tooltip = i18n.Fill2(tr("Next alarm: %s %s"), day, shown)
+    if next.alarm.label != "" { tooltip = i18n.Fill3(tr("Next alarm: %s %s, %s"), day, shown, next.alarm.label) }
+    bubble.AddEntry("tooltip", sinty.VariantText(tooltip))
+    var widgets = sinty.NewVariantBuilder("a(sa{sv})")
+    widgets.Add(dockWidget("bubble", &bubble))
+    publishDock(bus, "alarm:" + timeFormat(next.when, "%F %R") + next.alarm.label, widgets.End())
+}
+
+fn ignoreReply() fn(Option<sinty.Variant>, String) void {
+    fn(reply Option<sinty.Variant>, problem String) void {
+        discard reply
+        discard problem
+    }
+}
+
+fn publishDock(bus sinty.Bus, key String, widgets sinty.Variant) void {
+    const fresh = dock.Edit(fn(&held dockState) bool capture(key) {
+        if text.Equal(held.last, key) return false
+        held.last = text.Copy(key)
+        true
+    })
+    if !fresh return
+    bus.CallWith("dev.sinty.Dock", "/dev/sinty/Dock", "dev.sinty.Dock", "SetSuffix",
+        sinty.VariantTuple2(sinty.VariantText(clockId()), sinty.VariantBoxed(widgets)), sinty.BusCallNoAutoStart(), 2000, ignoreReply())
+}
