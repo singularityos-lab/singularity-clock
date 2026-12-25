@@ -284,6 +284,13 @@ struct dueAlarm {
     skipped bool
 }
 
+fn comesBefore(ring gio.DateTime, best Option<dueAlarm>) bool {
+    match best {
+        Some(found): ring.Compare(found.when) < 0
+        None: true
+    }
+}
+
 fn nextAlarm(now gio.DateTime) Option<dueAlarm> {
     const settings = clockSettings() else { return .None }
     const alarms = sinty.SettingsValue(settings, "alarms") else { return .None }
@@ -294,11 +301,7 @@ fn nextAlarm(now gio.DateTime) Option<dueAlarm> {
         index += 1
         if !entry.At(5).Bool() continue
         const ring = times.NextOccurrence(entry.At(1).Int32(), entry.At(2).Int32(), entry.At(3).Uint32(), now)
-        const sooner = match best {
-            Some(found): ring.Compare(found.when) < 0
-            None: true
-        }
-        if !sooner continue
+        if !comesBefore(ring, best) continue
         const id = entry.At(0).Text()
         const skipped = skippedAt(settings, id) == ring.ToUnix()
         best = .Some(dueAlarm { id = id label = entry.At(4).Text() when = ring skipped = skipped })
